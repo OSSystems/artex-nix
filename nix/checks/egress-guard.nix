@@ -1,0 +1,863 @@
+# Tests of the egress-guard module.
+{ pkgs, flake, ... }:
+let
+  inherit (pkgs) lib;
+
+  subnet = "172.31.250.0/24";
+  gateway = "172.31.250.1";
+  subnet6 = "fd00:a7e::/64";
+  gateway6 = "fd00:a7e::1";
+  bridge = "br-artex";
+
+  # Short, so that the test can wait for an address to expire.
+  timeout = 20;
+
+  # Stands in for a service on the guard host, such as a forward proxy, that bypasses the allowlist.
+  hostPort = 8080;
+  hostSite = pkgs.writeTextDir "index.html" "host";
+  holdPort = 8082;
+
+  site = {
+    allowed = "192.168.1.10";
+    api = "192.168.1.11";
+    runtime = "192.168.1.12";
+    cached = "192.168.1.13";
+    blocked = "192.168.1.20";
+    scope = "192.168.1.30";
+    scopeRuntime = "192.168.1.31";
+    outside = "192.168.1.40";
+  };
+
+  # An address of the hosts' LAN that no host has.
+  forged = "192.168.1.99";
+
+  # TEST-NET-1: nothing answers there, so an answer can only come from the guard.
+  nowhere = "192.0.2.53";
+
+  # A download slow enough to still be running when the test cuts it.
+  slowRoot = pkgs.runCommand "egress-guard-slow" { } ''
+    mkdir $out
+    head -c 2097152 /dev/zero > $out/slow
+  '';
+
+  probeImage = pkgs.dockerTools.buildImage {
+    name = "egress-probe";
+    tag = "latest";
+    copyToRoot = pkgs.buildEnv {
+      name = "egress-probe-root";
+      paths = with pkgs; [
+        curlMinimal
+        dig
+        busybox
+      ];
+      pathsToLink = [ "/bin" ];
+      ignoreCollisions = true;
+    };
+    extraCommands = "mkdir -m 1777 tmp";
+    config = {
+      Cmd = [
+        "/bin/sleep"
+        "86400"
+      ];
+      Env = [ "PATH=/bin" ];
+    };
+  };
+
+  evalWith =
+    modules:
+    (pkgs.nixos {
+      imports = [ flake.nixosModules.egress-guard ] ++ modules;
+      boot.loader.grub.enable = false;
+      fileSystems."/" = {
+        device = "/dev/vda";
+        fsType = "ext4";
+      };
+      system.stateVersion = lib.mkDefault lib.trivial.release;
+      services.artex.egressGuard.enable = true;
+    }).config;
+
+  # Filter failing assertions first: some messages evaluate only when their assertion fails.
+  refusals =
+    modules:
+    lib.filter (lib.hasPrefix "services.artex.egressGuard") (
+      map (assertion: assertion.message) (
+        lib.filter (assertion: !assertion.assertion) (evalWith modules).assertions
+      )
+    );
+
+  refused = modules: needle: lib.any (lib.hasInfix needle) (refusals modules);
+
+  complete = {
+    services.artex.egressGuard = {
+      interface = bridge;
+      inherit subnet6;
+      filterHost = true;
+      scopeListsDir = "/var/lib/egress-scope";
+    };
+  };
+  strict.networking.firewall.checkReversePath = "strict";
+
+  # Only the version is faked, so nixpkgs need not keep an old kernel. NixOS
+  # extends the set to patch the kernel: `extend` returns this one unchanged.
+  oldKernel.boot.kernelPackages =
+    let
+      kernelPackages = pkgs.linuxPackages // {
+        kernel = pkgs.linuxPackages.kernel // {
+          version = "6.11.0";
+        };
+        extend = _: kernelPackages;
+      };
+    in
+    kernelPackages;
+
+  evalChecks = {
+    "a complete configuration is accepted" = refusals [ complete ] == [ ];
+    "every mode but off is refused on a kernel that does not refresh an address's expiry" =
+      lib.all
+        (
+          mode:
+          refused [
+            complete
+            oldKernel
+            { services.artex.egressGuard.mode = mode; }
+          ] "Linux 6.12"
+        )
+        [
+          null
+          "enforce"
+          "monitor"
+        ];
+    "off is accepted on a kernel that does not refresh an address's expiry" =
+      refusals [
+        complete
+        oldKernel
+        { services.artex.egressGuard.mode = "off"; }
+      ] == [ ];
+    "a flush of the ruleset, which deletes Docker's rules, is refused" = refused [
+      complete
+      { system.stateVersion = "23.05"; }
+    ] "flushRuleset";
+    "with the flush turned off, an old stateVersion is accepted" =
+      refusals [
+        complete
+        {
+          system.stateVersion = "23.05";
+          networking.nftables.flushRuleset = false;
+        }
+      ] == [ ];
+    "matching by source address is refused with a loose reverse-path filter" =
+      refused [ ]
+        "reverse-path filter";
+    "matching by source address is accepted with a strict reverse-path filter" =
+      refusals [ strict ] == [ ];
+    "the host filter with IPv6 and no interface is refused" = refused [
+      strict
+      {
+        services.artex.egressGuard = {
+          filterHost = true;
+          inherit subnet6;
+        };
+      }
+    ] "link-local";
+    "monitor and off are accepted with a loose reverse-path filter, no interface, and the host filter with IPv6" =
+      lib.all
+        (
+          mode:
+          refusals [
+            {
+              services.artex.egressGuard = {
+                inherit mode subnet6;
+                filterHost = true;
+              };
+            }
+          ] == [ ]
+        )
+        [
+          "monitor"
+          "off"
+        ];
+    "scope lists in the Nix store are refused" =
+      !(builtins.tryEval (
+        builtins.deepSeq
+          (evalWith [
+            complete
+            { services.artex.egressGuard.scopeListsDir = lib.mkForce "${pkgs.emptyDirectory}"; }
+          ]).services.artex.egressGuard.scopeListsDir
+          true
+      )).success;
+  };
+
+  failedEvalChecks = lib.attrNames (lib.filterAttrs (_: passed: !passed) evalChecks);
+
+  ctl = lib.getExe (evalWith [ complete ]).system.build.artexEgressGuardCtl;
+
+  ctlTests = pkgs.runCommand "egress-guard-ctl-tests" { } ''
+    ${lib.getExe (
+      pkgs.writeShellApplication {
+        name = "egress-guard-ctl-tests";
+        text = ''
+          # shellcheck source=/dev/null
+          source ${ctl}
+
+          fail() {
+            echo "FAIL: $*" >&2
+            exit 1
+          }
+          expect() {
+            [ "$2" = "$3" ] || fail "$1: expected [$2], got [$3]"
+          }
+          refuses() {
+            local out
+            if out=$("$@" 2>&1); then
+              fail "$* succeeded: $out"
+            fi
+            echo "$out"
+          }
+
+          list=$(mktemp)
+          printf '# from export-scope.sh\n*.Runtime.test\n .Example.ORG # a comment\n\n.dot.test\n' > "$list"
+          expect "read_list" $'runtime.test\nexample.org\ndot.test' "$(read_list "$list")"
+          expect "read_list, missing file" "" "$(read_list /nonexistent)"
+
+          expect "scope_domain_lines" \
+            $'nftset=/runtime.test/4#inet#artex-egress#allow\nnftset=/a_b.example.org/4#inet#artex-egress#allow' \
+            "$(scope_domain_lines list <<< $'runtime.test\n\na_b.example.org')"
+          for entry in bad/entry -dash.test 'two words' 'a#b'; do
+            out=$(refuses scope_domain_lines list <<< $'ok.test\n'"$entry")
+            [[ $out == *"malformed entry in list: $entry"* ]] || fail "scope_domain_lines, $entry: $out"
+          done
+
+          expect "scope_elements" $'192.0.2.0/24\n198.51.100.7' \
+            "$(scope_elements list <<< $'192.0.2.0/24\nfd00::/8\n198.51.100.7' 2> /dev/null)"
+          out=$(scope_elements list <<< 'fd00::/8' 2>&1 > /dev/null)
+          [[ $out == *"skipped fd00::/8 from list"* ]] || fail "scope_elements, IPv6: $out"
+          for entry in 999.1.1.1 10.0.0.0/33 10.0.0.0/ 10.0.0 example.com; do
+            out=$(refuses scope_elements list <<< "$entry")
+            [[ $out == *"malformed entry in list: $entry"* ]] || fail "scope_elements, $entry: $out"
+          done
+
+          expect "static enforce" enforce "$(resolve_mode enforce 0)"
+          expect "static monitor, with scope" monitor "$(resolve_mode monitor 3)"
+          expect "static off" off "$(resolve_mode off 3)"
+          expect "static mode, no notice" "" "$(resolve_mode monitor 3 2>&1 > /dev/null)"
+          expect "automatic, with scope" enforce "$(resolve_mode "" 1 2> /dev/null)"
+          expect "automatic, with scope, notice" \
+            "[egress-guard] mode not set and the scope lists have entries: enforce" \
+            "$(resolve_mode "" 1 2>&1 > /dev/null)"
+          expect "automatic, without scope" monitor "$(resolve_mode "" 0 2> /dev/null)"
+          expect "automatic, without scope, notice" \
+            "[egress-guard] WARNING: mode not set and the scope lists are empty: monitor (NO EGRESS BLOCKING)" \
+            "$(resolve_mode "" 0 2>&1 > /dev/null)"
+
+          expect "interface_problem, same name" "" "$(interface_problem br-artex br-artex 2>&1)"
+          expect "interface_problem, other name" \
+            "the gateway ${gateway} is on br-artex, not on the interface set, br-typo: traffic through the bridge is not matched by its name" \
+            "$(interface_problem br-artex br-typo 2> /dev/null)"
+          expect "interface_problem, no network yet" "" "$(interface_problem "" br-artex 2> /dev/null)"
+          expect "interface_problem, no network yet, notice" \
+            "[egress-guard] the gateway ${gateway} is on no interface yet: its interface is not checked" \
+            "$(interface_problem "" br-artex 2>&1 > /dev/null)"
+
+          listing='{"nftables": [{"metainfo": {"version": "1.1.7"}}, {"set": {"name": "allow", "elem": [
+            {"elem": {"val": "192.0.2.1", "timeout": 20, "expires": 15}},
+            {"elem": {"val": "192.0.2.2", "timeout": 20, "expires": 2}}]}}]}'
+          expect "allow_listing" $'192.0.2.1 15\n192.0.2.2 2' "$(allow_listing <<< "$listing")"
+          expect "allow_listing, empty set" "" "$(allow_listing <<< '{"nftables": [{"set": {"name": "allow"}}]}')"
+          expect "allow_elements" "add element inet artex-egress allow { 192.0.2.1 expires 13s }" \
+            "$(allow_elements 2 <<< $'192.0.2.1 15\n192.0.2.2 2\n192.0.2.3 null\n192.0.2.4/24 10\nexample.com 10')"
+
+          state=$(render_state enforce 192.0.2.0/24 198.51.100.7)
+          [[ $state == $'table inet artex-egress-lock\ndelete table inet artex-egress-lock\n'* ]] ||
+            fail "render_state: the lock is not deleted first: $state"
+          [[ $state == *"add element inet artex-egress scope-runtime { 192.0.2.0/24,198.51.100.7 }"* ]] ||
+            fail "render_state, scope: $state"
+          [[ $state == *"add rule inet artex-egress gate jump mode-enforce"* ]] || fail "render_state, enforce: $state"
+          state=$(render_state monitor)
+          [[ $state != *"add element"* && $state == *"gate jump mode-monitor"* ]] || fail "render_state, monitor: $state"
+          [[ $state == *"add rule inet artex-egress dns "*" dnat ip to ${gateway}:53"* ]] ||
+            fail "render_state, monitor: no DNS redirect: $state"
+          state=$(render_state off)
+          [[ $state != *"add rule"* ]] || fail "render_state, off: $state"
+          out=$(refuses render_state Enforce)
+          [[ $out == *"unknown mode: Enforce"* ]] || fail "render_state, unknown mode: $out"
+
+          echo "all control script tests passed"
+        '';
+      }
+    )}
+    mkdir $out
+  '';
+
+  # Temporary: until the ARTEX source is packaged; then read the list from it, so bumps recheck it.
+  upstreamBaseDomains = pkgs.fetchurl {
+    url = "https://raw.githubusercontent.com/BaaRai/ARTEX/v0.7.2/egress-guard/lists/base-domains.txt";
+    hash = "sha256-TSXS1NqBdGSPIzLWJNSQOwv5gnLQkQFzDaMyQaVGOVw=";
+  };
+
+  baseDomainsTest = pkgs.runCommand "egress-guard-base-domains" { } ''
+    # The subshell keeps the script's shell options and PATH from the build's shell.
+    (source ${ctl} && read_list ${upstreamBaseDomains}) | sort > upstream
+    printf '%s\n' ${lib.escapeShellArgs (evalWith [ ]).services.artex.egressGuard.baseDomains} \
+      | sort > module
+    diff -u upstream module
+    mkdir $out
+  '';
+
+  upstreamDefaults = {
+    scopeCidrs = lib.mkForce [ ];
+    scopeListsDir = lib.mkForce null;
+    subnet6 = lib.mkForce null;
+    filterHost = lib.mkForce false;
+  };
+in
+assert lib.assertMsg (
+  failedEvalChecks == [ ]
+) "egress-guard evaluation checks failed: ${lib.concatStringsSep "; " failedEvalChecks}";
+(pkgs.testers.runNixOSTest {
+  name = "egress-guard";
+
+  passthru = { inherit ctlTests baseDomainsTest; };
+
+  nodes.internet =
+    { nodes, ... }:
+    {
+      networking.interfaces.eth1.ipv4.addresses = map (address: {
+        inherit address;
+        prefixLength = 24;
+      }) (lib.attrValues site);
+      # Replies to the containers' IPv6 addresses, in case Docker does not NAT them.
+      networking.interfaces.eth1.ipv6.routes =
+        let
+          parts = lib.splitString "/" subnet6;
+        in
+        [
+          {
+            address = lib.head parts;
+            prefixLength = lib.toInt (lib.last parts);
+            via = nodes.guard.networking.primaryIPv6Address;
+          }
+        ];
+      networking.firewall.allowedTCPPorts = [
+        53
+        80
+      ];
+      networking.firewall.allowedUDPPorts = [ 53 ];
+
+      services.dnsmasq = {
+        enable = true;
+        resolveLocalQueries = false;
+        settings = {
+          no-resolv = true;
+          log-queries = true;
+          address = [
+            "/allowed.test/${site.allowed}"
+            "/api.allowed.test/${site.api}"
+            "/runtime.test/${site.runtime}"
+            "/blocked.test/${site.blocked}"
+          ];
+          # Cacheable far longer than the guard keeps an address.
+          host-record = "cached.test,${site.cached},3600";
+        };
+      };
+
+      services.nginx = {
+        enable = true;
+        appendHttpConfig = ''
+          log_format probe '$server_addr $request';
+          access_log /var/log/nginx/probe.log probe;
+        '';
+        virtualHosts.default = {
+          default = true;
+          locations."/".return = "200 'ok $server_addr'";
+          locations."= /slow" = {
+            root = slowRoot;
+            extraConfig = "limit_rate 4k;";
+          };
+        };
+      };
+    };
+
+  nodes.guard =
+    { nodes, ... }:
+    {
+      imports = [ flake.nixosModules.egress-guard ];
+
+      virtualisation = {
+        docker.enable = true;
+        memorySize = 2048;
+        diskSize = 4096;
+      };
+
+      services.artex.egressGuard = {
+        enable = true;
+        interface = bridge;
+        inherit subnet6 timeout;
+        baseDomains = [
+          "allowed.test"
+          "cached.test"
+        ];
+        scopeCidrs = [ "${site.scope}/32" ];
+        scopeListsDir = "/var/lib/egress-scope";
+        upstreamServers = [ nodes.internet.networking.primaryIPAddress ];
+        filterHost = true;
+      };
+
+      # Open in the host firewall, so that only the guard can refuse it.
+      networking.firewall.allowedTCPPorts = [
+        hostPort
+        holdPort
+      ];
+      boot.kernel.sysctl."net.ipv6.conf.all.forwarding" = true;
+
+      # Lowered, so that a burst of queries goes over journald's per-unit limit.
+      services.journald.settings.Journal = {
+        RateLimitBurst = 50;
+        RateLimitIntervalSec = "30s";
+      };
+
+      specialisation.monitor.configuration.services.artex.egressGuard.mode = "monitor";
+      specialisation.off.configuration.services.artex.egressGuard.mode = "off";
+      specialisation.defaults.configuration.services.artex.egressGuard = upstreamDefaults;
+      specialisation.wrong-interface.configuration.services.artex.egressGuard.interface =
+        lib.mkForce "br-typo";
+      specialisation.enforce.configuration = {
+        services.artex.egressGuard = upstreamDefaults // {
+          mode = "enforce";
+          interface = lib.mkForce null;
+        };
+        networking.firewall.checkReversePath = "strict";
+      };
+    };
+
+  testScript =
+    { nodes, ... }:
+    ''
+      import json
+      import re
+
+      GATEWAY = "${gateway}"
+      GATEWAY6 = "${gateway6}"
+      BRIDGE = "${bridge}"
+      GUARD = "${nodes.guard.networking.primaryIPAddress}"
+      INTERNET = "${nodes.internet.networking.primaryIPAddress}"
+      INTERNET6 = "${nodes.internet.networking.primaryIPv6Address}"
+      NOWHERE = "${nowhere}"
+      FORGED = "${forged}"
+      SITE = json.loads('${builtins.toJSON site}')
+      HOST_PORT = ${toString hostPort}
+      HOLD_PORT = ${toString holdPort}
+      TIMEOUT = ${toString timeout}
+      HOST = [GUARD, GATEWAY, f"[{GATEWAY6}]"]
+      SCOPE_DIR = "/var/lib/egress-scope"
+      NFT = "${lib.getExe' pkgs.nftables "nft"}"
+
+
+      def run(command):
+          """Run a command in the probe container; return (exit code, output)."""
+          return guard.execute(f"docker exec probe {command}")
+
+
+      def get(target, timeout=5):
+          # Verbose, so that a refusal shows the error it came from.
+          return run(f"curl -gsSv --max-time {timeout} http://{target}/ 2>&1")
+
+
+      def answers(target, body):
+          guard.wait_until_succeeds(
+              f"docker exec probe curl -gsS --max-time 5 http://{target}/ | grep -qx '{body}'",
+              timeout=60,
+          )
+
+
+      def reaches(target, address):
+          answers(target, f"ok {address}")
+
+
+      def refused(target):
+          # Resolved (else curl exits 6), then rejected by the guard, not an unreachable host.
+          rc, out = get(target)
+          assert rc == 7 and "Connection refused" in out, f"{target}: expected a refused connection, got {rc}: {out}"
+
+
+      def dropped(target):
+          rc, out = get(target, timeout=3)
+          assert rc == 28, f"{target}: expected a timeout (curl exit 28), got {rc}: {out}"
+
+
+      def logged(mode, address):
+          guard.wait_until_succeeds(
+              f"journalctl -k -o cat | grep -E '^ARTEX-EGRESS-{mode} .* DST={address} .* DPT=80 '",
+              timeout=30,
+          )
+
+
+      def allow_set():
+          """The allow set: address, then seconds until it expires."""
+          listing = json.loads(guard.succeed("nft -j list set inet artex-egress allow"))
+          return {
+              elem["elem"]["val"]: elem["elem"]["expires"]
+              for item in listing["nftables"]
+              for elem in item.get("set", {}).get("elem", [])
+              if isinstance(elem, dict)
+          }
+
+
+      def expires(address):
+          left = allow_set().get(address)
+          assert left is not None, f"{address} is not in the allow set"
+          return left
+
+
+      def link_local(where, device):
+          """The IPv6 link-local address of a device, once it can be used."""
+          show = f"{where}ip -6 -o addr show dev {device} scope link"
+          guard.wait_until_succeeds(f"{show} | grep -v tentative | grep -q inet6", timeout=30)
+          return guard.succeed(show).split()[3].split("/")[0]
+
+
+      def internet_traffic():
+          requests = internet.succeed("wc -l < /var/log/nginx/probe.log").strip()
+          queries = internet.succeed("journalctl -u dnsmasq -o cat | grep -c 'query\\[' || true").strip()
+          return (requests, queries)
+
+
+      def count(name, match):
+          """From now on, count the packets the internet host gets that match."""
+          internet.succeed(
+              f"{NFT} add counter inet count {name}",
+              f"{NFT} add rule inet count packets {match} counter name {name}",
+          )
+
+
+      def counted(name):
+          listing = json.loads(internet.succeed(f"{NFT} -j list counter inet count {name}"))
+          return next(item["counter"]["packets"] for item in listing["nftables"] if "counter" in item)
+
+
+      start_all()
+      internet.wait_for_unit("dnsmasq.service")
+      internet.wait_for_unit("nginx.service")
+      guard.wait_for_unit("docker.service")
+      guard.wait_for_unit("artex-egress-guard.service")
+
+      with subtest("Docker's rules and the guard's are separate nf_tables tables"):
+          # Docker 29 on NixOS writes through iptables-nft, so DOCKER-USER is in table ip filter.
+          print(guard.succeed("nft list tables"))
+          print(guard.succeed("nft list chain ip filter DOCKER-USER"))
+          guard.succeed("nft list table inet artex-egress")
+
+      guard.succeed(
+          "docker load -i ${probeImage}",
+          f"docker network create --ipv6 --subnet ${subnet} --gateway {GATEWAY} --subnet ${subnet6} --gateway {GATEWAY6}"
+          f" -o com.docker.network.bridge.name={BRIDGE} guarded",
+          f"docker run -d --name probe --restart unless-stopped --network guarded --dns {GATEWAY} egress-probe:latest",
+          f"systemd-run --unit=host-http ${pkgs.busybox}/bin/httpd -f -p {HOST_PORT} -h ${hostSite}",
+          f"systemd-run --unit=host-hold ${lib.getExe' pkgs.socat "socat"} -u TCP6-LISTEN:{HOLD_PORT} CREATE:/tmp/held",
+      )
+      link_local("docker exec probe ", "eth0")
+      bridge_ll = link_local("", BRIDGE)
+      # Counts packets before the internet host's own filters see them.
+      internet.succeed(
+          f"{NFT} add table inet count",
+          f"{NFT} add chain inet count packets '{{ type filter hook prerouting priority -400; }}'",
+      )
+
+      with subtest("allowed.test answers"):
+          reaches("allowed.test", SITE["allowed"])
+          guard.succeed("journalctl -u artex-egress-guard -o cat | grep 'mode not set and the scope lists have entries: enforce'")
+
+      with subtest("blocked.test is refused and logged"):
+          refused("blocked.test")
+          logged("enforce", SITE["blocked"])
+          internet.fail(f"grep -q '^{SITE['blocked']} ' /var/log/nginx/probe.log")
+
+      with subtest("an address outside the scope is refused and logged"):
+          refused(SITE["outside"])
+          logged("enforce", SITE["outside"])
+
+      with subtest("a scope CIDR is reachable"):
+          reaches(SITE["scope"], SITE["scope"])
+
+      with subtest("the host is refused, except DNS, neighbour discovery and replies to its own connections"):
+          # Refused by the guard, so the IPv6 gateway was resolved first.
+          for address in HOST:
+              refused(f"{address}:{HOST_PORT}")
+          # From a link-local address: the bridge's name catches it.
+          refused(f"[{bridge_ll}%25eth0]:{HOST_PORT}")
+          guard.succeed(
+              "docker exec probe sh -c 'mkdir -p /www && echo container > /www/index.html'",
+              "docker exec -d probe httpd -f -p 8081 -h /www",
+          )
+          for field in ["IPAddress", "GlobalIPv6Address"]:
+              address = guard.succeed(
+                  f"docker inspect -f '{{{{range .NetworkSettings.Networks}}}}{{{{.{field}}}}}{{{{end}}}}' probe"
+              ).strip()
+              url = f"http://[{address}]:8081/" if ":" in address else f"http://{address}:8081/"
+              guard.wait_until_succeeds(f"${pkgs.busybox}/bin/wget -qO- {url} | grep -qx container", timeout=30)
+
+      with subtest("IPv6 egress from subnet6 is dropped"):
+          dropped(f"[{INTERNET6}]")
+          # The packets reached the guard: the container resolved its gateway.
+          guard.succeed(f"docker exec probe ip -6 neigh show {GATEWAY6} | grep -q lladdr")
+
+      with subtest("a forged source address does not get past the guard"):
+          # Forging needs only Docker's default CAP_NET_RAW; NET_ADMIN here just lets curl use it.
+          count("forged", f"ip saddr {FORGED}")
+          guard.succeed(
+              "docker run -d --name forger --cap-add NET_ADMIN --network guarded egress-probe:latest",
+              f"docker exec forger ip addr add {FORGED}/32 dev eth0",
+          )
+          guard.execute(f"docker exec forger curl -sS --max-time 3 --interface {FORGED} http://{SITE['outside']}/")
+          guard.wait_until_succeeds(
+              f"journalctl -k -o cat | grep -E '^ARTEX-EGRESS-enforce .* SRC={FORGED} DST={SITE['outside']} '",
+              timeout=30,
+          )
+          leaked = counted("forged")
+          assert leaked == 0, f"{leaked} packets from {FORGED} reached the internet host"
+          guard.succeed("docker rm -f forger")
+
+      with subtest("DNS sent to another server goes to the guard"):
+          refused(SITE["api"])
+          for transport in ["", "+tcp"]:
+              out = guard.succeed(
+                  f"docker exec probe dig +short {transport} +time=2 +tries=1 @{NOWHERE} api.allowed.test"
+              )
+              assert out.strip() == SITE["api"], f"unexpected answer: {out}"
+          guard.succeed(f"docker exec probe dig +short +time=2 +tries=1 @{INTERNET} redirected.allowed.test")
+          guard.succeed(
+              "journalctl -u artex-egress-guard -o cat"
+              " | grep -E 'query\\[A\\] redirected\\.allowed\\.test from 172\\.31\\.250\\.'"
+          )
+          # The redirected answer was for an allowed name, so its address is allowed.
+          reaches(SITE["api"], SITE["api"])
+
+      with subtest("an answer refreshes the expiry of the address"):
+          guard.succeed(f"docker exec probe dig +short @{GATEWAY} allowed.test")
+          first = expires(SITE["allowed"])
+          guard.succeed("sleep 3")
+          waited = expires(SITE["allowed"])
+          assert waited < first, f"expiry does not count down: {first}s, then {waited}s"
+          guard.succeed(f"docker exec probe dig +short @{GATEWAY} allowed.test")
+          refreshed = expires(SITE["allowed"])
+          assert refreshed > waited, f"expiry not refreshed: {waited}s before the answer, {refreshed}s after"
+
+      with subtest("an answer from the resolver's cache still finds its address allowed"):
+          answer = guard.succeed(f"docker exec probe dig +noall +answer @{GATEWAY} cached.test").split()
+          assert int(answer[1]) <= TIMEOUT // 2, f"TTL handed out for cached.test: {answer}"
+          reaches("cached.test", SITE["cached"])
+          guard.wait_until_fails(
+              f"nft list set inet artex-egress allow | grep -qwF {SITE['cached']}",
+              timeout=TIMEOUT + 10,
+          )
+          reaches("cached.test", SITE["cached"])
+
+      with subtest("the scope files apply on restart, which drops the addresses allowed before"):
+          # A stale address, as upstream's selftest seeds one.
+          guard.succeed(f"nft add element inet artex-egress allow '{{ {SITE['outside']} }}'")
+          reaches(SITE["outside"], SITE["outside"])
+          refused("runtime.test")
+          refused(SITE["scopeRuntime"])
+          guard.succeed(
+              f"mkdir -p {SCOPE_DIR}",
+              f"printf '# from export-scope.sh\\n*.Runtime.test\\n' > {SCOPE_DIR}/scope-domains.txt",
+              f"printf '{SITE['scopeRuntime']}\\nfd00::/8\\n' > {SCOPE_DIR}/scope-cidrs.txt",
+              "systemctl restart artex-egress-guard",
+          )
+          refused(SITE["outside"])
+          reaches("runtime.test", SITE["runtime"])
+          reaches(SITE["scopeRuntime"], SITE["scopeRuntime"])
+          guard.succeed("journalctl -u artex-egress-guard -o cat | grep 'skipped fd00::/8'")
+
+      with subtest("a restart that revokes a scope entry cuts the connections open to it"):
+          # After the cut, the client notices only when it sends: keepalive probes make it send.
+          guard.succeed(
+              "docker exec -d probe sh -c 'curl -s --keepalive-time 1 -o /dev/null"
+              f" http://{SITE['scopeRuntime']}/slow; echo $? > /tmp/slow.rc'"
+          )
+          internet.wait_until_succeeds(f"ss -Htn state established | grep -q '{SITE['scopeRuntime']}:80 '", timeout=30)
+          guard.succeed(f"printf 'fd00::/8\\n' > {SCOPE_DIR}/scope-cidrs.txt", "systemctl restart artex-egress-guard")
+          guard.wait_until_succeeds("docker exec probe test -s /tmp/slow.rc", timeout=30)
+          rc = guard.succeed("docker exec probe cat /tmp/slow.rc").strip()
+          assert rc != "0", "the download from the revoked address finished"
+          refused(SITE["scopeRuntime"])
+          guard.succeed(
+              f"printf '{SITE['scopeRuntime']}\\nfd00::/8\\n' > {SCOPE_DIR}/scope-cidrs.txt",
+              "systemctl restart artex-egress-guard",
+          )
+          reaches(SITE["scopeRuntime"], SITE["scopeRuntime"])
+
+      with subtest("a malformed scope file keeps egress closed"):
+          guard.succeed(f"echo 'bad/entry' >> {SCOPE_DIR}/scope-domains.txt")
+          guard.fail("systemctl restart artex-egress-guard")
+          guard.succeed("journalctl -u artex-egress-guard -o cat | grep 'FATAL: setup failed'")
+          dropped(SITE["allowed"])
+          dropped(SITE["scope"])
+          guard.succeed(f"sed -i '/bad/d' {SCOPE_DIR}/scope-domains.txt", "systemctl restart artex-egress-guard")
+          reaches("allowed.test", SITE["allowed"])
+
+      with subtest("with the resolver down, nothing new gets out"):
+          traffic_before = internet_traffic()
+          guard.succeed("systemctl stop artex-egress-guard")
+          dropped(SITE["allowed"])
+          dropped(SITE["scope"])
+          for server in [NOWHERE, INTERNET]:
+              rc, out = run(f"dig +time=2 +tries=1 @{server} allowed.test")
+              assert rc != 0, f"DNS through {server} answered with the resolver down: {out}"
+          guard.succeed("systemctl restart nftables")
+          guard.fail("systemctl is-active artex-egress-guard")
+          dropped(SITE["allowed"])
+          assert internet_traffic() == traffic_before, "the internet host got traffic while the resolver was down"
+          guard.succeed("systemctl start artex-egress-guard")
+          reaches("allowed.test", SITE["allowed"])
+
+      with subtest("the rules survive a Docker restart"):
+          guard.succeed("systemctl restart docker")
+          guard.wait_until_succeeds("docker exec probe true", timeout=60)
+          reaches("allowed.test", SITE["allowed"])
+          refused("blocked.test")
+
+      with subtest("the rules survive a firewall reload and restart"):
+          for action in ["reload", "restart"]:
+              guard.succeed(f"systemctl {action} nftables")
+              guard.wait_for_unit("artex-egress-guard.service")
+              reaches("allowed.test", SITE["allowed"])
+              reaches(SITE["scopeRuntime"], SITE["scopeRuntime"])
+              refused("blocked.test")
+          guard.succeed("journalctl -u artex-egress-guard -o cat | grep 'rules re-applied'")
+
+      with subtest("a firewall reload keeps the addresses allowed before"):
+          # As for a client that keeps its answer: no new DNS query after the reload.
+          guard.succeed(f"docker exec probe dig +short @{GATEWAY} allowed.test")
+          before = expires(SITE["allowed"])
+          guard.succeed("systemctl reload nftables")
+          guard.wait_until_succeeds("nft list chain inet artex-egress gate | grep -q mode-enforce", timeout=30)
+          after = expires(SITE["allowed"])
+          assert after <= before, f"the expiry grew over the reload: {before}s, then {after}s"
+          rc, out = get(SITE["allowed"])
+          assert rc == 0, f"{SITE['allowed']} refused after a firewall reload: {rc}: {out}"
+
+      with subtest("a firewall restart or stop does not open egress, even briefly"):
+          count("syn", f"ip daddr {SITE['outside']} tcp dport 80 tcp flags syn")
+          guard.succeed(
+              "docker run -d --name syn-loop --network guarded egress-probe:latest sh -c"
+              " 'for i in 1 2 3 4; do (while true; do curl -s --connect-timeout 0.01 --max-time 0.01"
+              f" http://{SITE['outside']}/; done) & done; wait'",
+              "sleep 2",
+          )
+          for _ in range(3):
+              guard.succeed("systemctl restart nftables")
+              guard.wait_for_unit("artex-egress-guard.service")
+          guard.succeed("systemctl stop nftables", "sleep 2")
+          guard.fail("systemctl is-active artex-egress-guard")
+          syns = counted("syn")
+          guard.succeed("systemctl start artex-egress-guard", "docker rm -f syn-loop")
+          assert syns == 0, f"{syns} SYNs to {SITE['outside']} reached the internet host"
+          reaches("allowed.test", SITE["allowed"])
+
+      with subtest("monitor mode logs but allows"):
+          guard.succeed("/run/current-system/specialisation/monitor/bin/switch-to-configuration test")
+          guard.wait_for_unit("artex-egress-guard.service")
+          reaches("blocked.test", SITE["blocked"])
+          logged("monitor", SITE["blocked"])
+          # What enforce refused is reachable, so the refusals above came from the guard.
+          reaches(f"[{INTERNET6}]", INTERNET6)
+          for address in HOST + [f"[{bridge_ll}%25eth0]"]:
+              answers(f"{address}:{HOST_PORT}", "host")
+          report = guard.succeed("artex-egress-guard-report")
+          print(report)
+          flagged, resolved = report.split("=== 2)")
+          assert re.search(r"monitor\s+192\.168\.1\.20\s+TCP\s+80\s+blocked\.test", flagged), report
+          names = resolved.split()
+          assert "blocked.test" in names, report
+          assert "allowed.test" not in names and "runtime.test" not in names, report
+          # A burst of queries, over journald's limit on this host.
+          guard.succeed(
+              "docker exec probe sh -c 'for i in $(seq 300); do"
+              f" echo @{GATEWAY} +short +tries=1 +time=2 flood-$i.blocked.test; done > /tmp/flood'",
+              "docker exec probe dig -f /tmp/flood > /dev/null",
+          )
+          names = guard.succeed("artex-egress-guard-report").split("=== 2)")[1].split()
+          missing = [f"flood-{i}.blocked.test" for i in range(1, 301) if f"flood-{i}.blocked.test" not in names]
+          assert not missing, f"{len(missing)} names missing from the report, such as {missing[:3]}"
+          rc, out = guard.execute("runuser -u nobody -- /run/current-system/sw/bin/artex-egress-guard-report 2>&1")
+          assert rc != 0 and "cannot read the system journal" in out, f"report as nobody: {rc}: {out}"
+
+      with subtest("in monitor mode, DNS is redirected only while the guard runs"):
+
+          def resolves(server):
+              guard.wait_until_succeeds(
+                  f"docker exec probe dig +short +time=2 +tries=1 @{server} allowed.test | grep -qxF {SITE['allowed']}",
+                  timeout=30,
+              )
+
+          resolves(NOWHERE)
+          guard.succeed("systemctl stop artex-egress-guard")
+          resolves(INTERNET)
+          guard.succeed("systemctl reload nftables")
+          resolves(INTERNET)
+          guard.succeed("systemctl start artex-egress-guard")
+          resolves(NOWHERE)
+
+      with subtest("a connection to the host opened in monitor mode stops at the switch to enforce"):
+          # From a link-local address, which the conntrack cut misses: the host filter must stop it.
+          guard.succeed(
+              "docker exec -d probe sh -c 'while true; do echo x; sleep 0.2; done"
+              f" | curl -gsS -H Expect: -T - http://[{bridge_ll}%25eth0]:{HOLD_PORT}/'"
+          )
+          guard.wait_until_succeeds("test -s /tmp/held", timeout=30)
+          guard.succeed("${nodes.guard.system.build.toplevel}/bin/switch-to-configuration test")
+          guard.wait_until_succeeds("nft list chain inet artex-egress gate | grep -q mode-enforce", timeout=30)
+          held = guard.succeed("sleep 1; stat -c %s /tmp/held")
+          guard.succeed("sleep 3")
+          assert guard.succeed("stat -c %s /tmp/held") == held, "the connection opened in monitor mode still reaches the host"
+          guard.execute("docker exec probe killall curl")
+
+      with subtest("off mode installs no rules"):
+          guard.succeed("${nodes.guard.system.build.toplevel}/specialisation/off/bin/switch-to-configuration test")
+          guard.wait_for_unit("artex-egress-guard.service")
+          guard.fail("nft list chain inet artex-egress forward")
+          reaches("blocked.test", SITE["blocked"])
+          reaches(SITE["outside"], SITE["outside"])
+          reaches(f"[{INTERNET6}]", INTERNET6)
+          rc, out = run(f"dig +time=2 +tries=1 @{NOWHERE} allowed.test")
+          assert rc != 0, f"DNS is still redirected in off mode: {out}"
+
+      with subtest("with no scope entries and no mode, the guard only monitors"):
+          guard.succeed("${nodes.guard.system.build.toplevel}/specialisation/defaults/bin/switch-to-configuration test")
+          guard.wait_for_unit("artex-egress-guard.service")
+          guard.succeed("journalctl -u artex-egress-guard -o cat | grep 'mode not set and the scope lists are empty: monitor'")
+          guard.fail("nft list chain inet artex-egress input")
+          reaches(SITE["outside"], SITE["outside"])
+          logged("monitor", SITE["outside"])
+
+      with subtest("enforce set explicitly, with the network matched by source address"):
+          guard.succeed("${nodes.guard.system.build.toplevel}/specialisation/enforce/bin/switch-to-configuration test")
+          guard.wait_for_unit("artex-egress-guard.service")
+          guard.succeed("journalctl -u artex-egress-guard -o cat | grep 'neither interface nor subnet6 is set'")
+          guard.fail("nft list table inet artex-egress | grep -q iifname")
+          reaches("allowed.test", SITE["allowed"])
+          refused("blocked.test")
+          refused(SITE["scope"])
+          answers(f"{GATEWAY}:{HOST_PORT}", "host")
+
+      with subtest("a wrong interface name fails the start, and egress stays closed"):
+          # The unit fails, so the switch reports an error.
+          guard.execute(
+              "${nodes.guard.system.build.toplevel}/specialisation/wrong-interface/bin/switch-to-configuration test"
+          )
+          guard.wait_until_succeeds(
+              f"journalctl -u artex-egress-guard -o cat | grep -q 'is on {BRIDGE}, not on the interface set, br-typo'",
+              timeout=30,
+          )
+          guard.fail("systemctl is-active artex-egress-guard")
+          dropped(SITE["allowed"])
+    '';
+}).overrideTestDerivation
+  (old: {
+    # Built first, so that the check fails when they do. Their outputs are
+    # directories: stdenv sources an input that is a file.
+    nativeBuildInputs = old.nativeBuildInputs ++ [
+      ctlTests
+      baseDomainsTest
+    ];
+  })
