@@ -19,6 +19,10 @@ This repository packages ARTEX and follows its release tags. Changes to how ARTE
 - x86_64-linux.
 - For `twin`, your hosts as NixOS configurations in a flake, and a Linux machine with KVM.
 
+## Credits
+
+The ARTEX package in `nix/packages/artex/` is adapted from the one in [mio-aotearoa/nurpkgs](https://github.com/mio-aotearoa/nurpkgs) (MIT).
+
 ## License
 
 The Nix code here is MIT; see [LICENSE](LICENSE). ARTEX itself is AGPL-3.0, and so are the packages and images built from it.
