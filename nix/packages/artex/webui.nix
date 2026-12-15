@@ -1,0 +1,53 @@
+# The ARTEX web UI as a static Next.js export, which the panel embeds.
+# Adapted from mio-aotearoa/nurpkgs (MIT):
+# https://github.com/mio-aotearoa/nurpkgs/blob/main/by-name/ar/artex/package.nix
+{
+  lib,
+  buildNpmPackage,
+  nodejs_22,
+  version,
+  src,
+}:
+
+buildNpmPackage {
+  pname = "artex-webui";
+  inherit version src;
+  sourceRoot = "${src.name}/web";
+
+  # Here, next to `src`, so that `nix-update --subpackage webui` finds it.
+  npmDepsHash = "sha256-BCfov9a1pSZlmKCFuagWmIX18gUOI6ly9Oi8nbgAc14=";
+
+  # As upstream's web stage (Dockerfile, v0.7.2).
+  nodejs = nodejs_22;
+
+  # Upstream skips install scripts (Dockerfile, v0.7.2); so must npm rebuild.
+  npmRebuildFlags = [ "--ignore-scripts" ];
+
+  # `next build` puts a random build ID in every page, so no two builds match.
+  # Temporary: until ARTEX sets generateBuildId (not reported upstream yet).
+  postPatch = ''
+    substituteInPlace next.config.mjs --replace-fail \
+      'const nextConfig = {' \
+      'const nextConfig = { generateBuildId: () => "artex-${version}",'
+  '';
+
+  npmBuildScript = "build:static";
+  env.NEXT_TELEMETRY_DISABLED = "1";
+
+  installPhase = ''
+    runHook preInstall
+    cp -r out $out
+    runHook postInstall
+  '';
+
+  meta = {
+    description = "Web UI of ARTEX, as a static export";
+    homepage = "https://github.com/BaaRai/ARTEX";
+    # web/LICENSE (MIT) covers the template the UI started from.
+    license = with lib.licenses; [
+      agpl3Only
+      mit
+    ];
+    platforms = lib.platforms.linux;
+  };
+}
