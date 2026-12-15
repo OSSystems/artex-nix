@@ -1,0 +1,36 @@
+[
+  {
+    "name": "chromium",
+    "revision": "1255",
+    "browserVersion": "159.0.8154.6",
+    "directory": "chromium-1255",
+    "executable": "chrome-linux64/chrome",
+    "urls": [
+      "https://cdn.playwright.dev/builds/cft/159.0.8154.6/linux64/chrome-linux64.zip"
+    ],
+    "hash": "sha256-NwYBEGwbVhmq5fBvej/cYINkhhNZNHeUYeKiCNd39ZY="
+  },
+  {
+    "name": "chromium-headless-shell",
+    "revision": "1255",
+    "browserVersion": "159.0.8154.6",
+    "directory": "chromium_headless_shell-1255",
+    "executable": "chrome-headless-shell-linux64/chrome-headless-shell",
+    "urls": [
+      "https://cdn.playwright.dev/builds/cft/159.0.8154.6/linux64/chrome-headless-shell-linux64.zip"
+    ],
+    "hash": "sha256-d6ZEL9PIrNO++eEGf8JvXvRkJ30i8OjLWNw+QHej5Fg="
+  },
+  {
+    "name": "ffmpeg",
+    "revision": "1013",
+    "directory": "ffmpeg-1013",
+    "executable": "ffmpeg-linux",
+    "urls": [
+      "https://cdn.playwright.dev/dbazure/download/playwright/builds/ffmpeg/1013/ffmpeg-linux.zip",
+      "https://playwright.download.prss.microsoft.com/dbazure/download/playwright/builds/ffmpeg/1013/ffmpeg-linux.zip",
+      "https://cdn.playwright.dev/builds/ffmpeg/1013/ffmpeg-linux.zip"
+    ],
+    "hash": "sha256-7phkNNFY90+12cX/EJICbO7bY/Mk/pC1volGCSa3tnk="
+  }
+]
