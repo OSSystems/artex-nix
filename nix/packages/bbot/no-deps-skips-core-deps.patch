@@ -1,0 +1,23 @@
+With deps.behavior "disable" (--no-deps), bbot 3.1.0 still runs
+install_core_deps() on a fresh home, which asks for a sudo password, so the
+scan dies without sudo or a terminal. Return early, as defaults.yml documents
+for "disable".
+
+This patch modifies bbot and is under bbot's license, AGPL-3.0.
+
+Temporary: until bbot skips install_core_deps() with deps.behavior "disable" (not reported upstream yet).
+--- a/bbot/core/helpers/depsinstaller/installer.py
++++ b/bbot/core/helpers/depsinstaller/installer.py
+@@ -165,6 +165,12 @@
+         self._batch_installed = set()
+
+     async def install(self, *modules):
++        # "disable" leaves every dependency to the user, core dependencies included,
++        # so there is nothing to check, install or wait for. Without this early
++        # return, --no-deps still installs the core dependencies, which asks for a
++        # sudo password and fails without a terminal or a network.
++        if self.deps_behavior == "disable":
++            return sorted(modules), []
+         # Concurrent scans (notably xdist workers) share the deps dir, so serialize
+         # installs across processes: without this they race on the same files and
+         # each pays the full install anyway.
