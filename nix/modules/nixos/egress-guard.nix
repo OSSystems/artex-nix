@@ -15,13 +15,17 @@ let
   tableFamily = "inet";
   tableName = "artex-egress";
   table = "${tableFamily} ${tableName}";
-  lockTable = "${table}-lock";
+  lockTableName = "${tableName}-lock";
+  lockTable = "${tableFamily} ${lockTableName}";
   # Directly in /run, which only root can write: root writes these and reads them while the
   # resolver runs, and the resolver's user would own any directory of the unit.
+  recordFile = "/run/${unit}.record";
   confFile = "/run/${unit}.dnsmasq.conf";
   lockFile = "/run/${unit}.lock";
   stateFile = "/run/${unit}.state.nft";
   savedFile = "/run/${unit}.allow.saved";
+  # Only on the tables and locks that keep egress closed while the guard is stopped.
+  closedTag = "artex-egress-guard: closed unless the guard runs";
 
   # Automatic mode too: it is resolved only at start. Upstream's bootstrap deny is enforce-only.
   failsClosed = cfg.mode == null || cfg.mode == "enforce";
@@ -75,40 +79,40 @@ let
   ];
 
   # `open` is monitor while the guard is not running: no DNS redirect, since no resolver answers.
+  verdicts = {
+    closed = "drop";
+    enforce = "jump mode-enforce";
+    monitor = "jump mode-monitor";
+    open = "jump mode-monitor";
+  };
+
   gateRules =
     state:
     let
       blocks = state == "closed" || state == "enforce";
     in
     {
-      gate =
-        {
-          closed = "drop";
-          enforce = "jump mode-enforce";
-          monitor = "jump mode-monitor";
-          open = "jump mode-monitor";
-        }
-        .${state};
+      gate = verdicts.${state};
       gate6 = lib.optionalString blocks "drop";
       gate-host = lib.optionalString (blocks && cfg.filterHost) "jump host-filter";
       dns = lib.optionalString (state != "open") dnsRedirect;
     };
 
-  gateFile =
+  gateText =
     state:
-    pkgs.writeText "${unit}-${state}.nft" (
-      lib.concatStrings (
-        lib.mapAttrsToList (
-          chain: rule:
-          ''
-            flush chain ${table} ${chain}
-          ''
-          + lib.optionalString (rule != "") ''
-            add rule ${table} ${chain} ${rule}
-          ''
-        ) (gateRules state)
-      )
+    lib.concatStrings (
+      lib.mapAttrsToList (
+        chain: rule:
+        ''
+          flush chain ${table} ${chain}
+        ''
+        + lib.optionalString (rule != "") ''
+          add rule ${table} ${chain} ${rule}
+        ''
+      ) (gateRules state)
     );
+
+  gateFile = state: pkgs.writeText "${unit}-${state}.nft" (gateText state);
 
   idleState = if failsClosed then "closed" else "open";
   initialGate = gateRules idleState;
@@ -188,7 +192,9 @@ let
   ''
   + lib.optionalString cfg.filterHost (filterChain "input" (rules "jump gate-host" toHost));
 
-  tableContent = ''
+  tableContentWith = scopeCidrs: ''
+    ${lib.optionalString failsClosed ''comment "${closedTag}"''}
+
     set allow {
       type ipv4_addr
       flags timeout
@@ -199,9 +205,7 @@ let
       type ipv4_addr
       flags interval
       auto-merge
-      ${lib.optionalString (
-        cfg.scopeCidrs != [ ]
-      ) "elements = { ${lib.concatStringsSep ", " cfg.scopeCidrs} }"}
+      ${lib.optionalString (scopeCidrs != [ ]) "elements = { ${lib.concatStringsSep ", " scopeCidrs} }"}
     }
 
     set scope-runtime {
@@ -247,14 +251,31 @@ let
     }
   '';
 
-  lockRuleset = pkgs.writeText "${unit}-lock.nft" ''
+  tableContent = tableContentWith cfg.scopeCidrs;
+
+  lockText = ''
     table ${lockTable}
     delete table ${lockTable}
     table ${lockTable} {
+      comment "${closedTag}"
       ${filterChain "forward" (rules "drop" (network.ip.egress ++ network.ip6.egress))}
       ${lib.optionalString cfg.filterHost (filterChain "input" (rules "drop" toHost))}
     }
   '';
+
+  lockRuleset = pkgs.writeText "${unit}-lock.nft" lockText;
+
+  # How the guard enforces, not what it lets through: a start after a change cuts. Not the resolver
+  # or the control script, whose store paths change with most nixpkgs updates.
+  rulesHash = builtins.hashString "sha256" (
+    lib.concatStrings (
+      [
+        (tableContentWith [ ])
+        lockText
+      ]
+      ++ map gateText (lib.attrNames verdicts)
+    )
+  );
 
   nftsetLine = domain: "nftset=/${domain}/4#${tableFamily}#${tableName}#allow";
 
@@ -327,6 +348,11 @@ let
       lock_file=${lockFile}
       state_file=${stateFile}
       saved_file=${savedFile}
+      record_file=${recordFile}
+      closed_tag=${lib.escapeShellArg closedTag}
+      network=${lib.escapeShellArg "${cfg.subnet} ${lib.defaultTo "-" cfg.subnet6} ${lib.defaultTo "-" cfg.interface}"}
+      rules_hash=${rulesHash}
+      static_cidrs=(${lib.escapeShellArgs cfg.scopeCidrs})
       interface=${lib.escapeShellArg (if cfg.interface == null then "" else cfg.interface)}
       domain_re=${lib.escapeShellArg "^${domainRegex}$"}
       cidr_re=${lib.escapeShellArg "^${cidrRegex}$"}
@@ -357,6 +383,21 @@ let
         [[ $out == *" flow entries have been deleted." ]] || die "cannot cut the open connections from $2: $out"
         out=''${out##*: }
         log "open connections from $2 cut: ''${out%% *}"
+      }
+
+      # A write that stops half way leaves the old file whole. 0644 whatever the unit's UMask: the
+      # resolver's user reads dnsmasq's configuration.
+      replace_file() {
+        (umask 022 && cat > "$1.new") && mv "$1.new" "$1" && return 0
+        rm -f "$1.new" 2> /dev/null || true
+        return 1
+      }
+
+      # Best effort: the record only spares the next start a cut, and without it that start cuts.
+      write_record() {
+        local err
+        err=$(replace_file "$1" <<< "$2" 2>&1) ||
+          log "WARN: cannot record this start, so the next one in enforce cuts the open connections: $err"
       }
 
       # The pure steps, for the tests: result on stdout, messages on stderr, no side effects.
@@ -442,11 +483,58 @@ let
         fi
       }
 
+      # The domains come on stdin.
+      state_record() {
+        local mode=$1 network=$2 rules=$3 entry
+        shift 3
+        {
+          echo "mode $mode"
+          echo "network $network"
+          echo "rules $rules"
+          while IFS= read -r entry; do
+            [ -z "$entry" ] || echo "domain $entry"
+          done
+          for entry in "$@"; do
+            echo "cidr ''${entry%/32}"
+          done
+        } | LC_ALL=C sort -u
+      }
+
+      cut_reason() {
+        local gone rc=0
+        grep -q '^mode ' <<< "$1" || rc=$?
+        if [ "$rc" -eq 1 ]; then
+          echo "no record of the previous start"
+          return 0
+        elif [ "$rc" -eq 0 ]; then
+          gone=$(grep -vxF -f <(echo "$2") <<< "$1") || rc=$?
+        fi
+        case $rc in
+          0) echo "the previous start let more through: $(awk 'NR <= 5 { printf "%s%s", (NR > 1 ? ", " : ""), $0 } END { if (NR > 5) printf " and %d more", NR - 5 }' <<< "$gone")" ;;
+          1) ;;
+          *) echo "cannot compare with the previous record (grep rc=$rc)" ;;
+        esac
+      }
+
+      # Whether one of the guard's tables in the listing on stdin carries the tag.
+      guarded() {
+        jq -e --arg tag "$closed_tag" '
+          any(.nftables[].table // empty;
+            .family == "${tableFamily}" and (.name == "${tableName}" or .name == "${lockTableName}") and .comment == $tag)
+        ' > /dev/null
+      }
+
       start() {
         trap on_exit EXIT
-        # Close first, so that a setup that fails half way leaves egress closed.
-        if "$fails_closed"; then
-          nft -f ${gateFile "closed"}
+        local previous
+        previous=$(cat "$record_file" 2> /dev/null) || true
+        # Close first, so that a setup that fails half way leaves egress closed: the record of the
+        # last start holds until the new rules apply. Without the close, egress may open before.
+        if ! "$fails_closed"; then
+          rm -f "$record_file"
+        elif ! nft -f ${gateFile "closed"}; then
+          rm -f "$record_file"
+          die "cannot close egress from ${cfg.subnet}"
         fi
         # A wrong bridge name leaves forged and IPv6 link-local sources unmatched.
         if "$has_hooks" && [ -n "$interface" ]; then
@@ -461,8 +549,7 @@ let
           fi
         fi
 
-        local conf=$conf_file state=$state_file
-        local domains="" cidrs="" n_domains=0 n_cidrs=0 domain_lines scope mode
+        local domains="" cidrs="" n_domains=0 n_cidrs=0 domain_lines scope mode conf state current reason
         local -a elements=()
         if [ -n "$lists_dir" ]; then
           domains=$(read_list "$lists_dir/scope-domains.txt")
@@ -484,28 +571,47 @@ let
           fi
         ''}
 
-        install -m 0644 ${staticConf} "$conf.new"
-        [ -z "$domain_lines" ] || echo "$domain_lines" >> "$conf.new"
-        dnsmasq --test --conf-file="$conf.new"
-        mv "$conf.new" "$conf"
+        conf=$(cat ${staticConf}; [ -z "$domain_lines" ] || echo "$domain_lines")
+        dnsmasq --test --conf-file=- <<< "$conf"
+        replace_file "$conf_file" <<< "$conf"
 
-        render_state "$mode" "''${elements[@]}" > "$state"
+        state=$(render_state "$mode" "''${elements[@]}")
+        replace_file "$state_file" <<< "$state"
+        rm -f "$record_file"
         # Flush allow, or a name taken out of the scope stays reachable until its address expires.
-        { echo "flush set ${table} allow"; cat "$state"; } | nft -f -
+        { echo "flush set ${table} allow"; cat "$state_file"; } | nft -f -
         # The allow set is empty now: no reload may put back what a save kept before.
-        rm -f "$saved_file" "$saved_file.new"
+        rm -f "$saved_file"
 
+        current=$(
+          { cat ${staticDomainsList}; echo "$domains"; } |
+            state_record "$mode" "$network" "$rules_hash" "''${static_cidrs[@]}" "''${elements[@]}"
+        )
         if [ "$mode" = enforce ]; then
-          ${cutConnections}
+          reason=$(cut_reason "$previous" "$current")
+          if [ -n "$reason" ]; then
+            log "$reason"
+            ${cutConnections}
+          else
+            log "open connections kept: the previous start let no more through"
+          fi
         fi
+        write_record "$record_file" "$current"
 
         log "rules applied (mode=$mode, subnet=${cfg.subnet}, domain suffixes: ${toString (lib.length staticDomains)} configured + $n_domains from the scope file, scope CIDRs: ${toString (lib.length cfg.scopeCidrs)} configured + ''${#elements[@]} from the scope file)"
       }
 
+      # Before the firewall creates the table: without a tagged table or lock, as while the guard is
+      # disabled or an older one runs, egress may have gone unguarded.
+      forget_if_unguarded() {
+        nft -j list tables | guarded || rm -f "$record_file"
+      }
+
       save() {
+        local listing
         [ -e "$state_file" ] || return 0
-        nft -j list set ${table} allow | allow_listing > "$saved_file.new"
-        mv "$saved_file.new" "$saved_file"
+        listing=$(nft -j list set ${table} allow | allow_listing)
+        replace_file "$saved_file" <<< "$listing"
       }
 
       # After the firewall's rules, which recreate the table as at boot. Only a started guard has a state.
@@ -555,14 +661,17 @@ let
           reload) reload ;;
           reapply) reapply ;;
           stop) stop ;;
+          forget-if-unguarded) forget_if_unguarded ;;
           *)
-            echo "usage: ${unit}-ctl start|save|reload|stop" >&2
+            echo "usage: ${unit}-ctl start|save|reload|reapply|stop|forget-if-unguarded" >&2
             exit 2
             ;;
         esac
       fi
     '';
   };
+
+  forgetIfUnguarded = "-${lib.getExe ctl} forget-if-unguarded";
 
   reportProgram = pkgs.writeText "${unit}-report.awk" ''
     ARGIND == 1 {
@@ -663,8 +772,23 @@ in
         allowlist, and closed again when the guard stops or fails, or the
         firewall stops or restarts. With `monitor`, DNS is redirected to the
         resolver only while the guard runs. To turn the guard off, set `off`
-        or disable it. Each start in `enforce` cuts the connections the
-        network opened before, such as those opened in `monitor`.
+        or disable it.
+
+        A start in `enforce` cuts the connections the network opened
+        before when the previous start let more through: it ran in
+        `monitor` or `off`, it allowed a domain or CIDR that this start does
+        not list (one that a broader entry covers counts too), it guarded
+        another subnet or interface, or it applied other nftables rules, as
+        after an update of this module. It also cuts them when it cannot
+        tell what the network could reach meanwhile: after a boot or a start
+        that failed after applying its rules, or when egress went unguarded,
+        as while the guard was disabled with the nftables firewall still on.
+        Other starts keep open connections, such as a restart with the same
+        scope, a firewall restart, a start after one that failed with egress
+        closed, or a start after a disable that also turned the firewall
+        off, since the firewall's stop kept egress closed. To cut them
+        anyway, remove {file}`${recordFile}`, then restart
+        `artex-egress-guard.service`.
 
         To calibrate the lists, run `monitor` for a while, then
         `artex-egress-guard-report [SINCE]` as root: it lists the flagged
@@ -774,9 +898,11 @@ in
         without a rebuild; a path in the Nix store is refused for that
         reason. The guard reads them when it starts: restart
         `artex-egress-guard.service` to apply a change. A restart also drops
-        the addresses allowed before and, in `enforce`, cuts the connections
-        open from the network, so a revoked target is cut off; new
-        connections need a fresh DNS answer.
+        the addresses allowed before, so new connections need a fresh DNS
+        answer. In `enforce`, a restart that removes an entry also cuts the
+        connections open from the network, so a revoked target is cut off.
+        One that only adds entries keeps them if the previous start was in
+        `enforce` too; `mode` lists when a start cuts.
 
         A missing file counts as empty. IPv6 CIDRs are skipped with a
         warning. Any other malformed entry stops the guard, which leaves
@@ -877,8 +1003,12 @@ in
       ExecStop = lib.mkIf failsClosed (
         lib.mkBefore [ "${lib.getExe' pkgs.nftables "nft"} -f ${lockRuleset}" ]
       );
+      # The record matters only to a guard that can start in enforce.
+      ExecStartPre = lib.mkIf failsClosed [ forgetIfUnguarded ];
       # A reload recreates the table with the allow set empty: save it first for the guard's reload.
-      ExecReload = lib.mkBefore [ "-${lib.getExe ctl} save" ];
+      ExecReload = lib.mkBefore (
+        lib.optional failsClosed forgetIfUnguarded ++ [ "-${lib.getExe ctl} save" ]
+      );
     };
 
     networking.firewall.extraInputRules = ''
