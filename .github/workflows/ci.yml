@@ -4,6 +4,8 @@ on:
   push:
     branches: [main]
   pull_request:
+  # update.yml runs it on the branches of its pull requests.
+  workflow_dispatch:
 
 permissions:
   contents: read
@@ -19,3 +21,36 @@ jobs:
       - uses: actions/checkout@v6
       - run: nix flake check -L
       - run: git ls-files -z '*.nix' | xargs -0 -r nix fmt -- --check
+
+  # The checks of a dispatched run do not show on a pull request; a commit
+  # status does. update.yml looks for the context "check" before it dispatches.
+  status-pending:
+    if: github.event_name == 'workflow_dispatch'
+    runs-on: octocat-microvm
+    permissions:
+      statuses: write
+    env:
+      STATE: pending
+      RESULT: running
+    steps:
+      - &status
+        name: Report the commit status
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh api "repos/$GITHUB_REPOSITORY/statuses/$GITHUB_SHA" -f state="$STATE" -f context=check \
+            -f target_url="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID" \
+            -f description="nix flake check and formatting: $RESULT" >/dev/null
+
+  status:
+    needs: [status-pending, check]
+    if: always() && github.event_name == 'workflow_dispatch'
+    runs-on: octocat-microvm
+    permissions:
+      statuses: write
+    env:
+      RESULT: ${{ needs.check.result }}
+      # error: the check did not complete.
+      STATE: ${{ needs.check.result == 'success' && 'success' || needs.check.result == 'failure' && 'failure' || 'error' }}
+    steps:
+      - *status
