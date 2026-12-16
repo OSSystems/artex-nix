@@ -1,0 +1,543 @@
+# Tests of services.artex's sandbox: through the runner's API, a task runs in a worker
+# whose only way out is its egress proxy, which lets the task's scope through and nothing else.
+{
+  pkgs,
+  flake,
+  perSystem,
+  ...
+}:
+let
+  inherit (pkgs) lib;
+  inherit (flake.lib) imageRef;
+
+  # TEST-NET-3: public to the egress proxy, which refuses private ranges unless in scope.
+  site = {
+    inscope = "203.0.113.10";
+    outscope = "203.0.113.20";
+  };
+  hostAddress = "203.0.113.2";
+  tokenFile = "/var/lib/artex-test/runner-token";
+
+  # The sandbox does not use the panel: this answers on its ports, so that the test can
+  # look for it from the worker, and calls the runner's API from the panel's networks. On
+  # 8788, in place of the recording proxy, it logs each request's peer and head and answers it.
+  panelStandIn = pkgs.dockerTools.streamLayeredImage {
+    name = "artex-panel-stand-in";
+    contents = with pkgs; [
+      busybox
+      curlMinimal
+      socat
+    ];
+    extraCommands = ''
+      mkdir -p www tmp
+      echo panel > www/index.html
+      cat > record <<'EOF'
+      #!/bin/sh
+      echo "peer $SOCAT_PEERADDR" >> /tmp/capture.log
+      while read -r line; do
+        line=$(echo "$line" | tr -d '\r')
+        [ -n "$line" ] || break
+        echo "$line" >> /tmp/capture.log
+      done
+      printf 'HTTP/1.1 200 OK\r\nContent-Length: 9\r\nConnection: close\r\n\r\nrecorded\n'
+      EOF
+      chmod +x record
+    '';
+    config = {
+      # sh stays PID 1, with a handler, so that docker stop ends it at once.
+      Entrypoint = [
+        "sh"
+        "-c"
+        "trap 'exit 0' TERM; socat TCP-LISTEN:8788,fork,reuseaddr EXEC:/record & httpd -f -p 8787 -h /www & wait"
+      ];
+      Env = [ "PATH=/bin" ];
+    };
+    passthru.skills = "${perSystem.self.artex.src}/skills";
+  };
+
+  # The recording proxy's CA, which the runner checks and mounts in the task's workers.
+  captureCA =
+    pkgs.runCommand "artex-test-capture-ca" { nativeBuildInputs = with pkgs; [ openssl ]; }
+      ''
+        openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes -days 3650 \
+          -subj /CN=artex-test-capture -keyout /dev/null -out $out
+      '';
+in
+pkgs.testers.runNixOSTest {
+  name = "artex-sandbox";
+
+  nodes.internet = {
+    networking.interfaces.eth1.ipv4.addresses = map (address: {
+      inherit address;
+      prefixLength = 24;
+    }) (lib.attrValues site);
+    networking.firewall.allowedTCPPorts = [
+      53
+      80
+    ];
+    networking.firewall.allowedUDPPorts = [ 53 ];
+
+    services.dnsmasq = {
+      enable = true;
+      resolveLocalQueries = false;
+      settings = {
+        no-resolv = true;
+        log-queries = true;
+        # Answers for all of .test, so that AAAA queries get no record rather than a refusal.
+        local = "/test/";
+        host-record = [
+          "inscope.test,${site.inscope}"
+          "outscope.test,${site.outscope}"
+          "leak.outscope.test,${site.outscope}"
+        ];
+      };
+    };
+
+    services.nginx = {
+      enable = true;
+      appendHttpConfig = ''
+        log_format probe '$remote_addr $server_addr $request';
+        access_log /var/log/nginx/probe.log probe;
+      '';
+      virtualHosts.default = {
+        default = true;
+        locations."/".return = "200 'ok $server_addr'";
+      };
+    };
+  };
+
+  nodes.machine =
+    { config, nodes, ... }:
+    {
+      imports = [ flake.nixosModules.artex ];
+
+      virtualisation = {
+        memorySize = 2048;
+        # The runner gives each worker two CPUs, which Docker refuses on a host with one.
+        cores = 2;
+        diskSize = 4096;
+      };
+
+      networking.interfaces.eth1.ipv4.addresses = [
+        {
+          address = hostAddress;
+          prefixLength = 24;
+        }
+      ];
+      networking.nameservers = [ nodes.internet.networking.primaryIPAddress ];
+      # Else the resolver of QEMU's user network, which does not answer, comes first.
+      networking.dhcpcd.enable = false;
+
+      # A port the host opens, for the worker to look for.
+      services.openssh.enable = true;
+
+      services.artex = {
+        enable = true;
+        images.panel = panelStandIn;
+        # Options other than the defaults, which only this test sets at run time.
+        runnerTokenFile = tokenFile;
+        network.bridgeName = "br-sandbox";
+        worker.extraPackages = with pkgs; [
+          hello
+          wget
+        ];
+      };
+      systemd.tmpfiles.rules = [
+        "d /var/lib/artex-test 0700 root root -"
+        "f ${tokenFile} 0600 root root - sandbox-runner-token"
+      ];
+
+      # After each stop of the rule, at shutdown too: whether Docker answers, and how many task
+      # containers run.
+      systemd.services.artex-tasks-firewall.serviceConfig.ExecStopPost = lib.getExe (
+        pkgs.writeShellApplication {
+          name = "artex-test-rule-stopped";
+          runtimeInputs = with pkgs; [
+            config.virtualisation.docker.package
+            coreutils
+          ];
+          text = ''
+            {
+              if docker info > /dev/null 2>&1; then echo docker=up; else echo docker=down; fi
+              echo "running=$(docker ps --quiet --filter label=artex.managed_by=artex-runner | wc -l)"
+            } > /var/lib/artex-test/rule-stopped
+          '';
+        }
+      );
+
+      # The test switches to it: other pools, as a rebuild may give.
+      specialisation.pools.configuration.services.artex.dockerAddressPools = [
+        {
+          base = "10.210.0.0/16";
+          size = 24;
+        }
+      ];
+
+      environment.systemPackages = with pkgs; [
+        jq
+        nftables
+      ];
+    };
+
+  testScript =
+    { nodes, ... }:
+    let
+      inherit (nodes.machine.services.artex.images) panel worker;
+      inherit (nodes.machine.system.build) toplevel;
+    in
+    ''
+      import base64
+      import hashlib
+      import json
+
+      SITE = json.loads('${builtins.toJSON site}')
+      HOST_ADDRESS = "${hostAddress}"
+      HOST_ADDRESSES = [HOST_ADDRESS, "${nodes.machine.networking.primaryIPAddress}"]
+      WORKER_IMAGE = "${imageRef worker}"
+      PANEL_IMAGE = "${imageRef panel}"
+      AUDIT = "/var/lib/artex/data/egress-audit"
+      CAPTURE_CA = open("${captureCA}").read()
+      CAPTURE_TOKEN = "sandbox-capture-token"
+      SWITCH_POOLS = "${toplevel}/specialisation/pools/bin/switch-to-configuration test"
+      TASK_CONTAINERS = "docker ps --quiet --filter label=artex.managed_by=artex-runner"
+
+      # probe NAME CURL-ARGS...: prints NAME=<HTTP status> <curl's exit status>.
+      # banner NAME ADDRESS PORT: prints NAME=<exit status> <what the service sends first>.
+      PROBE = r"""
+      probe() {
+          local name=$1 code
+          shift
+          code=$(curl -sS -o /dev/null -w '%{http_code}' --max-time 8 "$@" 2> /dev/null)
+          echo "$name=$code $?"
+      }
+      banner() {
+          local out
+          out=$(timeout 8 bash -c "exec 3<> /dev/tcp/$2/$3 && head -c 7 <&3" 2> /dev/null)
+          echo "$1=$? $out"
+      }
+      """
+
+
+      def run(token, task, script, domains=(), cidrs=(), capture=None):
+          """Run a script in the task's worker through the runner's API, as the panel calls it."""
+          body = {
+              "argv": ["bash", "-c", PROBE + script],
+              "workdir": "/workspace",
+              "timeout_ms": 120000,
+              "scope_domains": list(domains),
+              "scope_cidrs": list(cidrs),
+          }
+          if capture:
+              body["capture"] = capture
+          encoded = base64.b64encode(json.dumps(body).encode()).decode()
+          response = json.loads(
+              machine.succeed(
+                  f"echo {encoded} | base64 -d | docker exec -i artex curl -fsS --max-time 300"
+                  f" -H 'Authorization: Bearer {token}' -H 'Content-Type: application/json'"
+                  f" --data-binary @- http://artex-runner:8789/v1/tasks/{task}/exec"
+              )
+          )
+          print(f"{task}: exit {response['exit_code']}\n{response['stdout']}{response['stderr']}")
+          return dict(line.split("=", 1) for line in response["stdout"].splitlines() if "=" in line)
+
+
+      def refused(results, name):
+          """A probe the egress proxy answered with a refusal."""
+          assert results[name].split()[0] == "403", f"{name}: expected a refusal by the proxy, got {results[name]}"
+
+
+      def unreached(results, name):
+          """A probe that got no answer from its target: refused, or failed, by the proxy or the network."""
+          code, rc = results[name].split()
+          assert code in ("000", "403", "502", "504"), f"{name}: reached its target: HTTP {code}"
+          assert code != "000" or rc != "0", f"{name}: {results[name]}"
+
+
+      def addresses(container):
+          return machine.succeed(
+              f"docker inspect -f '{{{{range .NetworkSettings.Networks}}}}{{{{.IPAddress}}}} {{{{end}}}}' {container}"
+          ).split()
+
+
+      def task_network(task):
+          """The subnet and the gateway of the task's network."""
+          return machine.succeed(
+              f"docker network inspect -f '{{{{range .IPAM.Config}}}}{{{{.Subnet}}}} {{{{.Gateway}}}}{{{{end}}}}' artex-task-{task}"
+          ).split()
+
+
+      def no_ssh(results):
+          """A banner probe that got nothing from sshd."""
+          assert results["SSH"].split()[0] != "0" and "SSH-2.0" not in results["SSH"], f"the worker reached the host's sshd: {results['SSH']}"
+
+
+      def audit(task):
+          return [json.loads(line) for line in machine.succeed(f"cat {AUDIT}/{task}/egress.jsonl").splitlines()]
+
+
+      def bound():
+          """The runner's tasks and egress-audit are each one bind of data's."""
+          for name in ["tasks", "egress-audit"]:
+              data, runner = f"/var/lib/artex/data/{name}", f"/var/lib/artex/runner/{name}"
+              machine.succeed(f"[ $(stat -c %d:%i {data}) = $(stat -c %d:%i {runner}) ]")
+              count = machine.succeed(f"awk '$5 == \"{runner}\"' /proc/self/mountinfo | wc -l").strip()
+              assert count == "1", f"{runner} is mounted {count} times"
+
+
+      start_all()
+      internet.wait_for_unit("dnsmasq.service")
+      internet.wait_for_unit("nginx.service")
+      machine.wait_for_unit("artex-runner.service", timeout=900)
+      machine.wait_for_unit("artex-panel.service")
+      machine.wait_until_succeeds("docker exec artex true", timeout=60)
+      TOKEN = machine.succeed("cat ${tokenFile}")
+
+      with subtest("the runner token file and the bridge name set here take effect"):
+          machine.fail("test -e /var/lib/artex/secrets/runner-token")
+          machine.succeed("ip -4 addr show br-sandbox | grep -F 172.31.250.1/24 > /dev/null")
+
+      with subtest("the runner's API needs the token"):
+          code = machine.succeed("docker exec artex curl -s -o /dev/null -w '%{http_code}' http://artex-runner:8789/v1/health")
+          assert code == "401", f"health without the token: HTTP {code}"
+          health = json.loads(
+              machine.succeed(f"docker exec artex curl -fsS -H 'Authorization: Bearer {TOKEN}' http://artex-runner:8789/v1/health")
+          )
+          assert health["ok"] and health["docker"], health
+
+      with subtest("a task runs a command in a worker, as the executor, on a read-only root, with the extra packages"):
+          results = run(
+              TOKEN,
+              "scoped",
+              'echo UID=$(id -u); touch /etc/x 2> /dev/null && echo ROOT=rw || echo ROOT=ro; echo "HELLO=$(hello)"',
+              domains=["inscope.test"],
+          )
+          assert results["UID"] == "10001" and results["ROOT"] == "ro", results
+          assert results["HELLO"] == "Hello, world!", results
+          image = machine.succeed("docker inspect --format '{{.Config.Image}}' artex-worker-scoped").strip()
+          assert image == WORKER_IMAGE, f"the worker runs {image}"
+
+      with subtest("the in-scope site answers through the egress proxy, and the out-of-scope one is refused"):
+          results = run(
+              TOKEN,
+              "scoped",
+              """
+              echo "IN=$(curl -sS --max-time 8 http://inscope.test/)"
+              echo "SOCKS_IN=$(curl -sS --max-time 8 --proxy "$ALL_PROXY" http://inscope.test/)"
+              echo "WGET_IN=$(wget -q -T 8 -O - http://inscope.test/)"
+              probe OUT http://outscope.test/
+              probe OUT_IP http://203.0.113.20/
+              probe SOCKS_OUT --proxy "$ALL_PROXY" http://outscope.test/
+              """,
+              domains=["inscope.test"],
+          )
+          assert results["IN"] == f"ok {SITE['inscope']}", results
+          assert results["SOCKS_IN"] == f"ok {SITE['inscope']}", results
+          # worker.extraPackages' example: a program the worker lacks, through the proxy.
+          assert results["WGET_IN"] == f"ok {SITE['inscope']}", results
+          refused(results, "OUT")
+          refused(results, "OUT_IP")
+          assert results["SOCKS_OUT"].split()[0] == "000" and results["SOCKS_OUT"].split()[1] != "0", results
+          decisions = {(entry["host"], entry["decision"]) for entry in audit("scoped")}
+          for decision in [("inscope.test", "allow"), ("outscope.test", "deny"), (SITE["outscope"], "deny")]:
+              assert decision in decisions, f"{decision} is not in the audit log: {decisions}"
+          # The requests left through the host, from the proxy on egress-net.
+          internet.succeed(f"grep -x '{HOST_ADDRESS} {SITE['inscope']} GET / HTTP/1.1' /var/log/nginx/probe.log")
+          internet.fail(f"grep -F ' {SITE['outscope']} ' /var/log/nginx/probe.log")
+
+      with subtest("the worker cannot get around the proxy"):
+          results = run(
+              TOKEN,
+              "scoped",
+              """
+              probe DIRECT --noproxy '*' http://203.0.113.20/
+              probe DIRECT_NAME --noproxy '*' http://outscope.test/
+              getent hosts leak.outscope.test > /dev/null; echo "DNS=$?"
+              """,
+              domains=["inscope.test"],
+          )
+          unreached(results, "DIRECT")
+          unreached(results, "DIRECT_NAME")
+          # 2: getent found no address for a name that the internet's DNS has.
+          assert results["DNS"] == "2", f"DNS: getent exited {results['DNS']}"
+          internet.fail("journalctl -u dnsmasq -o cat | grep -F leak.outscope.test")
+          internet.fail(f"grep -F ' {SITE['outscope']} ' /var/log/nginx/probe.log")
+
+      with subtest("the worker has no engine socket"):
+          results = run(
+              TOKEN,
+              "scoped",
+              "for s in /var/run/docker.sock /run/docker.sock /run/containerd/containerd.sock; do test -e $s && echo SOCKET=$s; done; echo CHECKED=1",
+          )
+          assert results == {"CHECKED": "1"}, results
+          mounts = json.loads(machine.succeed("docker inspect --format '{{json .Mounts}}' artex-worker-scoped"))
+          assert not [m for m in mounts if "docker" in m["Source"] or "containerd" in m["Source"]], mounts
+
+      with subtest("the worker cannot reach the runner's API or the panel, even with them in scope"):
+          runner_ips = addresses("artex-runner")
+          panel_ips = addresses("artex")
+          gateways = machine.succeed(
+              "docker network inspect -f '{{range .IPAM.Config}}{{.Gateway}} {{end}}' artex_default artex_runner-net egress-net capture-net"
+          ).split()
+          panel_addresses = panel_ips + gateways + HOST_ADDRESSES
+          targets = {
+              "RUNNER": "artex-runner:8789",
+              "PANEL": "artex:8787",
+              "PANEL_PROXY": "artex:8788",
+              **{f"RUNNER_{i}": f"{ip}:8789" for i, ip in enumerate(runner_ips)},
+              **{f"PANEL_{i}": f"{ip}:8787" for i, ip in enumerate(panel_addresses)},
+              **{f"PANEL_PROXY_{i}": f"{ip}:8788" for i, ip in enumerate(panel_addresses)},
+          }
+          script = "".join(
+              f"probe {name}_DIRECT --noproxy '*' http://{target}/ &\n"
+              f"probe {name}_HTTP http://{target}/ &\n"
+              f'probe {name}_SOCKS --proxy "$ALL_PROXY" http://{target}/ &\n'
+              for name, target in targets.items()
+          ) + "wait\n"
+          for task, domains, cidrs in [
+              ("scoped", ["inscope.test"], []),
+              ("broad", ["artex", "artex-runner"], ["172.16.0.0/12", "192.168.0.0/16", "203.0.113.0/24"]),
+          ]:
+              results = run(TOKEN, task, script, domains=domains, cidrs=cidrs)
+              assert len(results) == 3 * len(targets), results
+              for name in results:
+                  unreached(results, name)
+              if task == "scoped":
+                  refused(results, "RUNNER_HTTP")
+                  refused(results, "PANEL_HTTP")
+
+      with subtest("the worker reaches nothing on the host, sshd included"):
+          _, gateway = task_network("scoped")
+          # sshd answers there, and from the stack's networks and docker0, which the rule leaves alone.
+          machine.succeed(f"timeout 5 bash -c 'exec 3<> /dev/tcp/{gateway}/22 && head -c 7 <&3' | grep -x SSH-2.0")
+          for network, address in [("egress-net", "172.31.252.1"), ("bridge", "172.17.0.1")]:
+              out = machine.succeed(f"docker run --rm --pull=never --network {network} --entrypoint socat {PANEL_IMAGE} -u -T 5 TCP:{address}:22 STDOUT")
+              assert out.startswith("SSH-2.0"), f"from {network}, sshd on {address} sent {out!r}"
+          results = run(
+              TOKEN,
+              "scoped",
+              f"banner SSH {gateway} 22; echo \"IPV6=$(cat /proc/net/if_inet6 2> /dev/null | grep -cv ' lo$')\"",
+              domains=["inscope.test"],
+          )
+          no_ssh(results)
+          # The rule is IPv4's: the worker has no IPv6 address but loopback's.
+          assert results["IPV6"] == "0", results
+
+      with subtest("a host on a network of its own whose addresses fall in the pools still reaches this host"):
+          machine.succeed("ip addr add 172.25.1.1/24 dev eth1")
+          internet.succeed("ip addr add 172.25.1.10/24 dev eth1")
+          internet.succeed("timeout 5 bash -c 'exec 3<> /dev/tcp/172.25.1.1/22 && head -c 7 <&3' | grep -x SSH-2.0")
+          internet.succeed("ip addr del 172.25.1.10/24 dev eth1")
+          machine.succeed("ip addr del 172.25.1.1/24 dev eth1")
+
+      with subtest("a stop of the rule stops the task containers, then removes the table; a task's next command starts them again"):
+          machine.succeed(f"[ -n \"$({TASK_CONTAINERS})\" ]")
+          machine.succeed("systemctl stop artex-tasks-firewall")
+          machine.succeed(f"[ -z \"$({TASK_CONTAINERS})\" ]")
+          machine.fail("nft list table inet artex-tasks")
+          machine.succeed("systemctl start artex-runner")
+          assert run(TOKEN, "scoped", "echo DONE=1", domains=["inscope.test"]) == {"DONE": "1"}
+
+      with subtest("a switch that changes the pools succeeds, and the task networks of the earlier ones stay off the host"):
+          subnet, gateway = task_network("scoped")
+          rc, out = machine.execute(f"{SWITCH_POOLS} 2>&1")
+          print(out)
+          assert rc == 0, f"the switch exited {rc}"
+          # The switch restarted Docker, and the containers with it.
+          machine.wait_for_unit("artex-panel.service")
+          machine.wait_until_succeeds("docker exec artex true", timeout=60)
+          machine.succeed(f"nft get element inet artex-tasks pools '{{ {subnet} }}'")
+          # Once Docker is back, the rule holds the pools and the task networks, no more.
+          machine.fail("nft get element inet artex-tasks pools '{ 172.27.255.0/24 }'")
+          no_ssh(run(TOKEN, "scoped", f"banner SSH {gateway} 22", domains=["inscope.test"]))
+
+      with subtest("with Docker stopped, a reload of the rule keeps its set and succeeds, and a start fails"):
+          rule = machine.succeed("nft list set inet artex-tasks pools")
+          start = machine.succeed("sed -n 's/^ExecStart=//p' /etc/systemd/system/artex-tasks-firewall.service").strip()
+          machine.succeed("systemctl stop docker.socket docker.service", "systemctl reload artex-tasks-firewall")
+          machine.fail(start)
+          now = machine.succeed("nft list set inet artex-tasks pools")
+          assert now == rule, f"the set went from {rule} to {now}"
+          machine.succeed("systemctl start artex-runner artex-panel")
+          machine.wait_until_succeeds("docker exec artex true", timeout=60)
+
+      # Through docker-proxy, as a reverse proxy on the host would reach the panel's 8787.
+      with subtest("a client of the host's 127.0.0.1 reaches the panel from 172.31.250.1, the address for ARTEX_TRUSTED_PROXIES"):
+          machine.succeed("curl -fsS http://127.0.0.1:8788/peer")
+          peers = [line.split()[1] for line in machine.succeed("docker exec artex cat /tmp/capture.log").splitlines() if line.startswith("peer ")]
+          assert peers[-1].split(":")[0] == "172.31.250.1", peers
+
+      # The real panel asks for capture only from its agent loop; the stand-in records what reaches artex:8788.
+      with subtest("with capture on, the egress proxy hands the task's requests to artex:8788 on capture-net"):
+          results = run(
+              TOKEN,
+              "captured",
+              'echo "IN=$(curl -sS --max-time 8 http://inscope.test/)"; echo "CA=$(sha256sum < /etc/artex-capture/ca.pem | cut -d " " -f 1)"',
+              domains=["inscope.test"],
+              capture={"ca_cert_pem": CAPTURE_CA, "token": CAPTURE_TOKEN},
+          )
+          assert results["IN"] == "recorded", results
+          assert results["CA"] == hashlib.sha256(CAPTURE_CA.encode()).hexdigest(), results
+          heads = machine.succeed("docker exec artex cat /tmp/capture.log").splitlines()
+          assert "GET http://inscope.test/ HTTP/1.1" in heads, heads
+          markers = [base64.b64decode(h.split()[2]).decode() for h in heads if h.lower().startswith("proxy-authorization: basic ")]
+          assert f"artex-capture:3129:{CAPTURE_TOKEN}:captured" in markers, markers
+
+      with subtest("deleting a task removes its containers and network, and keeps its audit log"):
+          response = json.loads(
+              machine.succeed(f"docker exec artex curl -fsS -X DELETE -H 'Authorization: Bearer {TOKEN}' http://artex-runner:8789/v1/tasks/scoped")
+          )
+          assert response["deleted"], response
+          machine.fail("docker container inspect artex-worker-scoped", "docker container inspect artex-egress-scoped", "docker network inspect artex-task-scoped")
+          assert audit("scoped"), "the audit log is gone"
+
+      with subtest("root in the panel can rename data's tasks, or put a link there, and the runner's binds stay on data's"):
+          machine.succeed("install -d -m 0700 /srv/decoy")
+          machine.succeed("docker exec artex sh -c 'mv /app/data/tasks /app/data/tasks.old && ln -s /srv/decoy /app/data/tasks'")
+          # The panel only reads egress-audit.
+          machine.fail("docker exec artex touch /app/data/egress-audit/probe")
+          machine.fail("docker exec artex mv /app/data/egress-audit /app/data/egress-audit.old")
+          run(TOKEN, "renamed", "touch /workspace/written")
+          print(machine.succeed("ls -laR /srv/decoy /var/lib/artex/data/tasks.old/renamed 2>&1 || true"))
+          machine.succeed("[ -z \"$(ls -A /srv/decoy)\" ]", "test -e /var/lib/artex/data/tasks.old/renamed/written")
+          # As at boot, or after a rebuild.
+          machine.fail("systemctl restart artex-setup")
+          machine.succeed("journalctl -u artex-setup -o cat | grep -xF '/var/lib/artex/data/tasks is a link: refusing it'")
+          machine.succeed("stat -c '%a %U' /srv/decoy | grep -x '700 root'")
+
+      with subtest("once the link is gone, artex-setup binds the directory then at data/tasks for the runner"):
+          machine.succeed("rm /var/lib/artex/data/tasks", "systemctl start artex-runner artex-panel")
+          machine.wait_until_succeeds("docker exec artex true", timeout=60)
+          bound()
+          run(TOKEN, "fresh", "echo DONE=1")
+          machine.succeed("test -d /var/lib/artex/data/tasks/fresh", "test ! -e /var/lib/artex/data/tasks.old/fresh")
+
+      with subtest("artex-setup refuses a link where a state directory goes, rather than chmod its target"):
+          audit_root = "/var/lib/artex/data/egress-audit"
+          machine.succeed("install -d -m 0700 /srv/private")
+          machine.succeed("systemctl stop artex-panel artex-runner", f"mv {audit_root} {audit_root}.real", f"ln -s /srv/private {audit_root}")
+          machine.fail("systemctl restart artex-setup")
+          machine.succeed(f"journalctl -u artex-setup -o cat | grep -xF '{audit_root} is a link: refusing it'")
+          machine.succeed("stat -c '%a' /srv/private | grep -x 700")
+          machine.succeed(f"rm {audit_root}", f"mv {audit_root}.real {audit_root}")
+
+      with subtest("at shutdown, the rule stops the task containers while Docker still answers"):
+          machine.succeed(f"[ -n \"$({TASK_CONTAINERS})\" ]", "rm -f /var/lib/artex-test/rule-stopped")
+          machine.shutdown()
+          machine.start()
+          machine.wait_for_unit("artex-runner.service", timeout=300)
+          machine.wait_for_unit("artex-panel.service")
+          machine.wait_until_succeeds("docker exec artex true", timeout=60)
+          stopped = machine.succeed("cat /var/lib/artex-test/rule-stopped").split()
+          assert stopped == ["docker=up", "running=0"], f"after the rule's stop: {stopped}"
+
+      # A reboot comes back to the first pools: the tasks since the switch have networks of earlier ones.
+      with subtest("after a reboot, the runner's binds are data's again, and the task networks of earlier pools stay off the host"):
+          subnet, gateway = task_network("fresh")
+          assert subnet.startswith("10.210."), subnet
+          bound()
+          machine.succeed(f"nft get element inet artex-tasks pools '{{ {subnet} }}'")
+          no_ssh(run(TOKEN, "fresh", f"banner SSH {gateway} 22"))
+          run(TOKEN, "rebooted", "echo DONE=1")
+          machine.succeed("test -d /var/lib/artex/data/tasks/rebooted")
+    '';
+}

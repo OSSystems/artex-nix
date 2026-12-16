@@ -55,6 +55,99 @@ in
 {
   inherit licensesOf debianAlternatives;
 
+  imageRef = image: "${image.imageName}:${image.imageTag}";
+
+  # services.artex's skills rule, pure: what to do with a skill, from the digests of its copy
+  # in skills, of the version that copy came from in skills-upstream, and of the panel
+  # image's; - for none.
+  skillsDecide =
+    pkgs:
+    pkgs.writeShellApplication {
+      name = "artex-skills-decide";
+      text = ''
+        installed=$1 base=$2 image=$3
+        if [ "$image" = - ]; then
+          if [ "$base" = - ]; then
+            echo own
+          elif [ "$installed" = "$base" ]; then
+            echo drop
+          else
+            echo release
+          fi
+        elif [ "$installed" = - ]; then
+          if [ "$base" = - ]; then echo follow; else echo deleted; fi
+        elif [ "$installed" = "$base" ] || [ "$installed" = "$image" ]; then
+          echo follow
+        elif [ "$base" = "$image" ]; then
+          echo keep
+        else
+          echo report
+        fi
+      '';
+    };
+
+  # artex-skills-sync IMAGE SKILLS BASE: applies decide's rule to each skill of IMAGE, the
+  # panel image's, and of BASE, which keeps the version each skill of SKILLS came from. It
+  # follows no link, as the panel writes in SKILLS.
+  skillsSync =
+    pkgs: decide:
+    pkgs.writeShellApplication {
+      name = "artex-skills-sync";
+      runtimeInputs = with pkgs; [
+        coreutils
+        gnutar
+      ];
+      text = ''
+        image_root=$1 skills=$2 base_root=$3
+        temp=$(dirname -- "$skills")/.copy
+        digest() {
+          if [ -e "$1" ] || [ -L "$1" ]; then
+            tar --create --file=- --directory="''${1%/*}" --sort=name --format=gnu --hard-dereference \
+              --mtime=@0 --owner=0 --group=0 --numeric-owner --mode=a+rwX -- "''${1##*/}" |
+              sha256sum | cut -d ' ' -f 1
+          else
+            echo -
+          fi
+        }
+        copy() {
+          rm -rf -- "$temp"
+          cp -r -- "$1" "$temp"
+          chmod -R u+w -- "$temp"
+          rm -rf -- "$2"
+          # -T: should $2 be back as a link, or a directory with entries, this fails rather
+          # than move into it.
+          mv -T -- "$temp" "$2"
+        }
+        shopt -s nullglob
+        declare -A names=()
+        for dir in "$image_root"/*/ "$base_root"/*/; do
+          dir=''${dir%/}
+          names[''${dir##*/}]=1
+        done
+        for name in "''${!names[@]}"; do
+          installed=$skills/$name base=$base_root/$name image=$image_root/$name
+          i=$(digest "$installed")
+          b=$(digest "$base")
+          u=$(digest "$image")
+          action=$(${pkgs.lib.getExe decide} "$i" "$b" "$u")
+          case $action in
+            own | keep | deleted) ;;
+            follow)
+              [ "$i" = "$u" ] || copy "$image" "$installed"
+              [ "$b" = "$u" ] || copy "$image" "$base"
+              ;;
+            report) echo "skills/$name is kept as edited here; the panel image's is $image" ;;
+            drop) rm -rf -- "$installed" "$base" ;;
+            release) rm -rf -- "$base" ;;
+            *)
+              echo "skills/$name: the rule gave '$action'" >&2
+              exit 1
+              ;;
+          esac
+        done
+      '';
+    };
+
   # Debian packages of the upstream images that ship part of a nixpkgs package: the programs
   # each puts on PATH in bookworm (packages.debian.org file list), less those nixpkgs lacks.
   debianSubsets =
