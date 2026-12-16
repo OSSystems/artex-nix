@@ -16,7 +16,12 @@ let
   tableName = "artex-egress";
   table = "${tableFamily} ${tableName}";
   lockTable = "${table}-lock";
-  runDir = "/run/${unit}";
+  # Directly in /run, which only root can write: root writes these and reads them while the
+  # resolver runs, and the resolver's user would own any directory of the unit.
+  confFile = "/run/${unit}.dnsmasq.conf";
+  lockFile = "/run/${unit}.lock";
+  stateFile = "/run/${unit}.state.nft";
+  savedFile = "/run/${unit}.allow.saved";
 
   # Automatic mode too: it is resolved only at start. Upstream's bootstrap deny is enforce-only.
   failsClosed = cfg.mode == null || cfg.mode == "enforce";
@@ -311,13 +316,17 @@ let
       jq
       nftables
       resolver
+      util-linux
     ];
     text = ''
       shopt -s inherit_errexit
       ${listsLib}
       static_mode=${lib.escapeShellArg (if cfg.mode == null then "" else cfg.mode)}
       static_scope_entries=${toString (lib.length cfg.scopeDomains + lib.length cfg.scopeCidrs)}
-      run_dir=${runDir}
+      conf_file=${confFile}
+      lock_file=${lockFile}
+      state_file=${stateFile}
+      saved_file=${savedFile}
       interface=${lib.escapeShellArg (if cfg.interface == null then "" else cfg.interface)}
       domain_re=${lib.escapeShellArg "^${domainRegex}$"}
       cidr_re=${lib.escapeShellArg "^${cidrRegex}$"}
@@ -331,6 +340,8 @@ let
       on_exit() {
         local rc=$?
         [ "$rc" -eq 0 ] && return 0
+        # Or a reapply before the stop puts back the rules of a start that failed.
+        rm -f "$state_file"
         if "$fails_closed"; then
           log "FATAL: setup failed (rc=$rc); egress from ${cfg.subnet} stays closed until the guard starts cleanly"
         else
@@ -450,7 +461,7 @@ let
           fi
         fi
 
-        local conf=$run_dir/dnsmasq.conf state=$run_dir/state.nft
+        local conf=$conf_file state=$state_file
         local domains="" cidrs="" n_domains=0 n_cidrs=0 domain_lines scope mode
         local -a elements=()
         if [ -n "$lists_dir" ]; then
@@ -481,6 +492,8 @@ let
         render_state "$mode" "''${elements[@]}" > "$state"
         # Flush allow, or a name taken out of the scope stays reachable until its address expires.
         { echo "flush set ${table} allow"; cat "$state"; } | nft -f -
+        # The allow set is empty now: no reload may put back what a save kept before.
+        rm -f "$saved_file" "$saved_file.new"
 
         if [ "$mode" = enforce ]; then
           ${cutConnections}
@@ -490,24 +503,35 @@ let
       }
 
       save() {
-        [ -e "$run_dir/state.nft" ] || return 0
-        nft -j list set ${table} allow | allow_listing > "$run_dir/allow.saved.new"
-        mv "$run_dir/allow.saved.new" "$run_dir/allow.saved"
+        [ -e "$state_file" ] || return 0
+        nft -j list set ${table} allow | allow_listing > "$saved_file.new"
+        mv "$saved_file.new" "$saved_file"
+      }
+
+      # After the firewall's rules, which recreate the table as at boot. Only a started guard has a state.
+      reapply() {
+        local restore="" age put_back=""
+        [ -e "$state_file" ] || return 0
+        if [ -e "$saved_file" ]; then
+          age=$(($(date +%s) - $(stat -c %Y "$saved_file")))
+          restore=$(allow_elements "$age" < "$saved_file")
+          put_back=", allowed addresses put back: $(grep -c . <<< "$restore" || true)"
+        fi
+        { cat "$state_file"; [ -z "$restore" ] || echo "$restore"; } | nft -f -
+        rm -f "$saved_file"
+        log "rules re-applied$put_back"
       }
 
       reload() {
-        local state=$run_dir/state.nft saved=$run_dir/allow.saved restore="" age
-        if [ -e "$saved" ]; then
-          age=$(($(date +%s) - $(stat -c %Y "$saved")))
-          restore=$(allow_elements "$age" < "$saved")
-        fi
-        { cat "$state"; [ -z "$restore" ] || echo "$restore"; } | nft -f -
-        rm -f "$saved"
+        reapply
         kill -HUP "$MAINPID"
-        log "rules re-applied, allowed addresses put back: $(grep -c . <<< "$restore" || true); resolver cache cleared"
+        log "resolver cache cleared"
       }
 
       stop() {
+        # A run's files go with it: while the guard is stopped a save finds no state, and no reload
+        # puts back addresses saved in an earlier run.
+        rm -f "$conf_file" "$state_file" "$saved_file"
         "$has_hooks" || return 0
         nft list table ${table} > /dev/null 2>&1 || return 0
         nft -f ${gateFile idleState}
@@ -520,10 +544,16 @@ let
 
       # The tests source this script: run a step only when it is executed.
       if [[ ''${BASH_SOURCE[0]} == "$0" ]]; then
+        # One step at a time: the firewall's save runs in its own unit, unordered with the guard's
+        # steps. Root's alone, or the resolver's user could open the lock and hold it.
+        (umask 077 && : >> "$lock_file")
+        exec 9< "$lock_file"
+        flock 9
         case "''${1:-}" in
           start) start ;;
           save) save ;;
           reload) reload ;;
+          reapply) reapply ;;
           stop) stop ;;
           *)
             echo "usage: ${unit}-ctl start|save|reload|stop" >&2
@@ -828,6 +858,11 @@ in
       }
     ];
 
+    # The race fails closed, so a warning, not a refusal. Monitor and off boot with egress open.
+    warnings =
+      lib.optional (failsClosed && lib.versionOlder config.systemd.package.version "259")
+        "services.artex.egressGuard: systemd ${config.systemd.package.version} ignores nftables.service's ExecReloadPost, so a firewall reload during a guard start can leave egress closed until the guard's next start or reload.";
+
     networking.nftables.enable = true;
     networking.nftables.tables.${tableName} = {
       family = tableFamily;
@@ -835,6 +870,9 @@ in
     };
 
     systemd.services.nftables.serviceConfig = {
+      # systemd drops the reload it propagates to a guard that is starting, and the save below waits
+      # for the start: put the guard's state back after the firewall's rules. systemd 259 or later.
+      ExecReloadPost = [ "-${lib.getExe ctl} reapply" ];
       # A firewall stop, which a restart does, deletes the table: lock the network first.
       ExecStop = lib.mkIf failsClosed (
         lib.mkBefore [ "${lib.getExe' pkgs.nftables "nft"} -f ${lockRuleset}" ]
@@ -862,19 +900,18 @@ in
         "nftables.service"
         "docker.service"
       ];
-      # A firewall reload recreates the table as it is at boot: apply the guard's state again.
+      # On a firewall reload: clear the resolver's cache, and before systemd 259 put the state back.
       unitConfig.ReloadPropagatedFrom = [ "nftables.service" ];
       # The mode can depend on the configured lists: restart to recompute it.
       restartTriggers = [ tableContent ];
       startLimitIntervalSec = 0;
       serviceConfig = {
         ExecStartPre = "+${lib.getExe ctl} start";
-        ExecStart = "${lib.getExe resolver} --keep-in-foreground --conf-file=${runDir}/dnsmasq.conf";
+        ExecStart = "${lib.getExe resolver} --keep-in-foreground --conf-file=${confFile}";
         ExecReload = "+${lib.getExe ctl} reload";
         ExecStopPost = "+${lib.getExe ctl} stop";
         Restart = "always";
         RestartSec = 5;
-        RuntimeDirectory = unit;
         # The report needs every query; a zero limit means journald's default, so set a huge burst.
         # journald scales it up to 12x by free space, in 32 bits: keep it under 90 million.
         LogRateLimitIntervalSec = "1s";
