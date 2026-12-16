@@ -18,4 +18,4 @@ jobs:
     steps:
       - uses: actions/checkout@v6
       - run: nix flake check -L
-      - run: nix fmt -- --check $(git ls-files '*.nix')
+      - run: git ls-files -z '*.nix' | xargs -0 -r nix fmt -- --check
