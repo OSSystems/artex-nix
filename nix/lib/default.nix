@@ -38,9 +38,22 @@ let
           ln -s ${pkgs.lib.getBin pkg}/bin/$program $out/bin/$program
         done
       '';
+
+  # Links in /bin, such as Debian's /bin/sh to dash; above the toolsets' bash, which has a
+  # bin/sh too.
+  debianAlternatives =
+    pkgs: links:
+    pkgs.lib.meta.setPrio (-20) (
+      pkgs.runCommand "debian-alternatives" { } ''
+        mkdir -p $out/bin
+        ${pkgs.lib.concatStrings (
+          pkgs.lib.mapAttrsToList (name: target: "ln -s ${target} $out/bin/${name}\n") links
+        )}
+      ''
+    );
 in
 {
-  inherit licensesOf;
+  inherit licensesOf debianAlternatives;
 
   # Debian packages of the upstream images that ship part of a nixpkgs package: the programs
   # each puts on PATH in bookworm (packages.debian.org file list), less those nixpkgs lacks.
@@ -197,4 +210,93 @@ in
       [ "$failed" = 0 ]
       touch $out
     '';
+
+  # The programs of Debian bookworm's essential packages, which upstream's panel and worker
+  # images get from their base, less hostname; /bin/sh and awk are dash and mawk, as in Debian.
+  debianBase =
+    pkgs: with pkgs; [
+      bashInteractive
+      coreutils
+      dash
+      diffutils
+      findutils
+      getent
+      gnugrep
+      gnused
+      gnutar
+      gzip
+      mawk
+      ncurses
+      perl
+      util-linux
+      which
+      (debianAlternatives pkgs {
+        sh = lib.getExe dash;
+        awk = lib.getExe mawk;
+      })
+    ];
+
+  # `copies`: the packages that extraCommands copies files from, counted in the license.
+  image =
+    pkgs:
+    {
+      name,
+      packages,
+      copies ? [ ],
+      users ? { },
+      path ? "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
+      extraCommands ? "",
+      fakeRootCommands ? "",
+      config ? { },
+      meta ? { },
+      passthru ? { },
+    }:
+    let
+      inherit (pkgs) lib;
+      usr = pkgs.buildEnv {
+        name = "${name}-usr";
+        paths = map lib.getBin packages;
+        pathsToLink = [
+          "/bin"
+          "/sbin"
+        ];
+        extraPrefix = "/usr";
+      };
+      accounts = lib.mapAttrsToList (name: user: user // { inherit name; }) users;
+      passwd = lib.concatStrings (
+        [ "root:x:0:0:root:/root:/bin/bash\n" ]
+        ++ map (u: "${u.name}:x:${toString u.uid}:${toString u.gid}::${u.home}:${u.shell}\n") accounts
+        ++ [ "nobody:x:65534:65534:nobody:/nonexistent:/usr/sbin/nologin\n" ]
+      );
+      group = lib.concatStrings (
+        [ "root:x:0:\n" ]
+        ++ map (u: "${u.name}:x:${toString u.gid}:\n") accounts
+        ++ [ "nogroup:x:65534:\n" ]
+      );
+    in
+    pkgs.dockerTools.streamLayeredImage {
+      inherit name fakeRootCommands passthru;
+      contents = with pkgs; [
+        usr
+        dockerTools.caCertificates
+      ];
+      extraCommands = ''
+        ln -s usr/bin bin
+        ln -s usr/sbin sbin
+        mkdir -p -m 1777 tmp var/tmp
+        printf %s ${lib.escapeShellArg passwd} > etc/passwd
+        printf %s ${lib.escapeShellArg group} > etc/group
+        echo 'hosts: files dns' > etc/nsswitch.conf
+      ''
+      + extraCommands;
+      config = config // {
+        Env = [ "PATH=${path}" ] ++ config.Env or [ ];
+      };
+      meta = {
+        # dockerTools.caCertificates has no meta: its bundle is cacert's.
+        license = licenseOf pkgs (packages ++ copies ++ (with pkgs; [ cacert ]));
+        platforms = [ "x86_64-linux" ];
+      }
+      // meta;
+    };
 }
