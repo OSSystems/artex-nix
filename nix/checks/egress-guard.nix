@@ -87,6 +87,9 @@ let
 
   refused = modules: needle: lib.any (lib.hasInfix needle) (refusals modules);
 
+  guardWarnings =
+    modules: lib.filter (lib.hasPrefix "services.artex.egressGuard") (evalWith modules).warnings;
+
   complete = {
     services.artex.egressGuard = {
       interface = bridge;
@@ -109,6 +112,11 @@ let
       };
     in
     kernelPackages;
+
+  # NixOS 25.11's, the last systemd without ExecReloadPost.
+  oldSystemd.systemd.package = pkgs.systemd // {
+    version = "258.7";
+  };
 
   evalChecks = {
     "a complete configuration is accepted" = refusals [ complete ] == [ ];
@@ -133,6 +141,23 @@ let
         oldKernel
         { services.artex.egressGuard.mode = "off"; }
       ] == [ ];
+    "a complete configuration gets no warning" = guardWarnings [ complete ] == [ ];
+    "a systemd without ExecReloadPost warns in enforce and automatic mode, not in monitor or off" =
+      lib.all
+        (
+          mode:
+          lib.any (lib.hasInfix "ExecReloadPost") (guardWarnings [
+            complete
+            oldSystemd
+            { services.artex.egressGuard.mode = mode; }
+          ]) == (mode == null || mode == "enforce")
+        )
+        [
+          null
+          "enforce"
+          "monitor"
+          "off"
+        ];
     "a flush of the ruleset, which deletes Docker's rules, is refused" = refused [
       complete
       { system.stateVersion = "23.05"; }
@@ -450,6 +475,7 @@ assert lib.assertMsg (
       HOST = [GUARD, GATEWAY, f"[{GATEWAY6}]"]
       SCOPE_DIR = "/var/lib/egress-scope"
       NFT = "${lib.getExe' pkgs.nftables "nft"}"
+      CTL = "${lib.getExe nodes.guard.system.build.artexEgressGuardCtl}"
 
 
       def run(command):
@@ -521,6 +547,15 @@ assert lib.assertMsg (
           return (requests, queries)
 
 
+      def as_resolver(command):
+          """Run a command in the resolver's mount namespace and as its user, as after an exploit."""
+          pid = guard.succeed("systemctl show -P MainPID artex-egress-guard").strip()
+          # Root's until it runs dnsmasq, right after a start: a plant as root would prove nothing.
+          guard.wait_until_succeeds(f"[ $(stat -c %u /proc/{pid}) -ne 0 ]", timeout=30)
+          uid, gid = guard.succeed(f"stat -c '%u %g' /proc/{pid}").split()
+          return guard.execute(f"nsenter -t {pid} -m -S {uid} -G {gid} {command}")
+
+
       def count(name, match):
           """From now on, count the packets the internet host gets that match."""
           internet.succeed(
@@ -539,6 +574,11 @@ assert lib.assertMsg (
       internet.wait_for_unit("nginx.service")
       guard.wait_for_unit("docker.service")
       guard.wait_for_unit("artex-egress-guard.service")
+      # From the control script, so that the checks follow the files wherever they are kept.
+      STATE, SAVED = (
+          guard.succeed(f"grep -oP '^{name}=\\K.*' ${lib.getExe nodes.guard.system.build.artexEgressGuardCtl}").strip()
+          for name in ["state_file", "saved_file"]
+      )
 
       with subtest("Docker's rules and the guard's are separate nf_tables tables"):
           # Docker 29 on NixOS writes through iptables-nft, so DOCKER-USER is in table ip filter.
@@ -685,6 +725,68 @@ assert lib.assertMsg (
               "systemctl restart artex-egress-guard",
           )
           reaches(SITE["scopeRuntime"], SITE["scopeRuntime"])
+
+      with subtest("the resolver's user cannot redirect the firewall's save or feed the guard's reload"):
+          # Root saves the allow set on a firewall reload, and the guard's reload hands the state to nft.
+          as_resolver(f"ln -s /etc/planted-save {SAVED}.new")
+          as_resolver(f"sh -c 'echo add table inet planted > {STATE}.new && mv -f {STATE}.new {STATE}'")
+          guard.succeed("systemctl reload nftables", "systemctl reload artex-egress-guard")
+          guard.fail("test -e /etc/planted-save")
+          guard.fail("nft list table inet planted")
+          reaches("allowed.test", SITE["allowed"])
+          refused("blocked.test")
+
+      # A unit that systemd-run starts has the manager's PATH, where flock looks for sleep.
+      guard.succeed("systemctl set-environment PATH=/run/current-system/sw/bin")
+
+      with subtest("the firewall's save waits for a step of the guard in progress"):
+          lock = guard.succeed(f"grep -oP '^lock_file=\\K.*' {CTL}").strip()
+          # Held as a step of the guard holds it.
+          guard.succeed(f"systemd-run --unit=held-lock flock {lock} sleep 60")
+          guard.wait_until_fails(f"flock -n {lock} true", timeout=30)
+          rc, out = guard.execute(f"timeout 3 {CTL} save 2>&1")
+          assert rc == 124, f"the save did not wait for the step in progress: {rc}: {out}"
+          guard.succeed("systemctl stop held-lock", f"timeout 30 {CTL} save")
+
+      with subtest("a start drops the allow set saved before it"):
+          # As a firewall save that wrote after the guard's stop.
+          guard.succeed(
+              "systemctl stop artex-egress-guard",
+              f"echo '{SITE['outside']} {TIMEOUT}' > {SAVED}",
+              "systemctl start artex-egress-guard",
+          )
+          # Temporary: until a reload no longer kills a dnsmasq still starting (open, in the PR's findings).
+          reaches("allowed.test", SITE["allowed"])
+          guard.succeed("systemctl reload artex-egress-guard")
+          refused(SITE["outside"])
+
+      with subtest("a firewall reload while the guard starts leaves the guard's rules in place"):
+          # Enough runtime entries for the start to last a few seconds.
+          guard.succeed(
+              f"seq -f 'slow-%g.test' 40000 >> {SCOPE_DIR}/scope-domains.txt",
+              "systemctl stop artex-egress-guard",
+              "systemctl start --no-block artex-egress-guard",
+              "timeout 30 sh -c 'until [ $(systemctl show -P SubState artex-egress-guard) = start-pre ]; do sleep 0.1; done'",
+              # Past the start's flock, so that the firewall's save waits for it.
+              "sleep 0.5",
+              "systemctl reload --no-block nftables",
+          )
+          state = guard.succeed("systemctl show -P ActiveState artex-egress-guard").strip()
+          assert state == "activating", f"the start ended before the firewall's reload: {state}"
+          guard.wait_until_succeeds('[ -z "$(systemctl list-jobs --no-legend)" ]', timeout=120)
+          guard.succeed("systemctl is-active artex-egress-guard")
+          gate = guard.succeed("nft list chain inet artex-egress gate")
+          assert "jump mode-enforce" in gate, f"egress stays closed after the firewall's reload: {gate}"
+          reaches(SITE["scopeRuntime"], SITE["scopeRuntime"])
+          guard.succeed(f"sed -i '/^slow-/d' {SCOPE_DIR}/scope-domains.txt", "systemctl restart artex-egress-guard")
+
+      with subtest("a start that fails after applying its rules leaves no state to apply again"):
+          # A directory where the start removes the saved allow set makes it fail after the apply.
+          guard.succeed("systemctl stop artex-egress-guard", f"mkdir {SAVED}")
+          guard.fail(f"{CTL} start")
+          guard.fail(f"test -e {STATE}")
+          guard.succeed(f"rmdir {SAVED}", "systemctl start artex-egress-guard")
+          reaches("allowed.test", SITE["allowed"])
 
       with subtest("a malformed scope file keeps egress closed"):
           guard.succeed(f"echo 'bad/entry' >> {SCOPE_DIR}/scope-domains.txt")
