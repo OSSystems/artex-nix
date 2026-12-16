@@ -83,6 +83,8 @@ pkgs.bbot.overridePythonAttrs (old: {
   # For the license of an env that links bbot (flake.lib.licenseOf).
   passthru = (old.passthru or { }) // {
     bundled = python3Packages.requiredPythonModules dependencies ++ moduleTools;
+    # The version is nixpkgs'; flake.lock moves it, not the daily release bump.
+    skipBulkUpdate = true;
   };
 
   meta = old.meta // {
