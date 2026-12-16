@@ -1,0 +1,347 @@
+name: Update
+
+on:
+  schedule:
+    - cron: "23 4 * * *"
+    - cron: "53 4 * * 1"
+  workflow_dispatch:
+    inputs:
+      update:
+        description: Which pull request to update
+        type: choice
+        options:
+          - both
+          - packages
+          - flake-lock
+        default: both
+
+permissions: {}
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  packages:
+    # Daily; the cron must match the first schedule above.
+    if: github.event.schedule == '23 4 * * *' || (github.event_name == 'workflow_dispatch' && inputs.update != 'flake-lock')
+    runs-on: octocat-microvm
+    # The Playwright update runs code from npm, so this job only reads;
+    # packages-pr applies its patch.
+    permissions:
+      contents: read
+      pull-requests: read
+    concurrency: update-packages-${{ github.ref_name }}
+    env:
+      KIND: packages
+      GH_TOKEN: ${{ github.token }}
+      NIX_CONFIG: access-tokens = github.com=${{ github.token }}
+      NIX_UPDATE: github:Mic92/nix-update/v1.17.0
+    outputs:
+      action: ${{ steps.plan.outputs.action }}
+      title: ${{ steps.plan.outputs.title }}
+      errors: ${{ steps.plan.outputs.errors }}
+      message: ${{ steps.describe.outputs.message }}
+      body: ${{ steps.describe.outputs.body }}
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+
+      # A dispatch from another branch, such as a test, gets pull request
+      # branches of its own.
+      - &branch
+        name: Name the pull request branch
+        env:
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+        run: |
+          branch=update/$KIND
+          if [[ $GITHUB_EVENT_NAME == workflow_dispatch && $GITHUB_REF_NAME != "$DEFAULT_BRANCH" ]]; then
+            branch+=-$GITHUB_REF_NAME
+          fi
+          echo "BRANCH=$branch" >>"$GITHUB_ENV"
+
+      # Updating the branch rebuilds it from the base, which would drop the
+      # commits of others. An API error fails the job rather than push.
+      - &guard
+        name: Leave the pull request alone if someone else changed it
+        id: guard
+        run: |
+          pr=$(gh api "repos/$GITHUB_REPOSITORY/pulls?state=open&head=$GITHUB_REPOSITORY_OWNER:$BRANCH" --jq '.[0].number // empty')
+          if [[ -n $pr ]]; then
+            gh api --paginate "repos/$GITHUB_REPOSITORY/pulls/$pr/commits?per_page=100" --jq '.[]' | jq -s . >"$RUNNER_TEMP/commits.json"
+            jq -r --argjson number "$pr" \
+              'last | "open=\({$number, parent: .parents[0].sha, subject: (.commit.message | split("\n")[0])} | tojson)"' \
+              "$RUNNER_TEMP/commits.json" >>"$GITHUB_OUTPUT"
+            # Committers too: an amend or a fixup keeps the bot as the author.
+            others=$(jq -r '[.[].commit | .author.name, .committer.name | select(. != "github-actions[bot]")] | unique | join(", ")' \
+              "$RUNNER_TEMP/commits.json")
+            if [[ -n $others ]]; then
+              echo "::warning::Pull request #$pr has commits by $others, so this run leaves it alone."
+              echo "taken=true" >>"$GITHUB_OUTPUT"
+            fi
+          fi
+
+      # The decision is .github/update/plan.jq's; this step fetches what it needs.
+      - name: Find the releases to update to
+        id: plan
+        if: steps.guard.outputs.taken != 'true'
+        env:
+          OPEN: ${{ steps.guard.outputs.open }}
+        run: |
+          nix eval --json .#packages.x86_64-linux --apply "$(<.github/update/packages.nix)" >"$RUNNER_TEMP/packages.json"
+          jq .versions "$RUNNER_TEMP/packages.json" >"$RUNNER_TEMP/before.json"
+          jq -r '.selected[].repo // empty' "$RUNNER_TEMP/packages.json" | sort -u >"$RUNNER_TEMP/repos"
+          : >"$RUNNER_TEMP/releases.json"
+          while read -r repo; do
+            # Unread is null: plan.jq makes this repository's packages unfollowable, and no other.
+            if releases=$(gh api --paginate "repos/$repo/releases?per_page=100" --jq '.[] | {tag_name, draft, prerelease}'); then
+              jq -sc --arg repo "$repo" '{($repo): .}' <<<"$releases"
+            else
+              jq -nc --arg repo "$repo" '{($repo): null}'
+            fi >>"$RUNNER_TEMP/releases.json"
+          done <"$RUNNER_TEMP/repos"
+          closed=
+          if [[ -z $OPEN ]]; then
+            closed=$(gh api "repos/$GITHUB_REPOSITORY/pulls?state=closed&head=$GITHUB_REPOSITORY_OWNER:$BRANCH&per_page=1" \
+              --jq '.[0] // empty | {number, title, merged: (.merged_at != null)}')
+          fi
+          if [[ -n $closed ]]; then
+            number=$(jq .number <<<"$closed")
+            # Only the issues API says who closed a pull request.
+            by=$(gh api "repos/$GITHUB_REPOSITORY/issues/$number" --jq '.closed_by.login // ""')
+            closed=$(jq -c --arg by "$by" '{title, merged, closedBy: $by}' <<<"$closed")
+          fi
+          jq -n --arg base "$GITHUB_SHA" --slurpfile packages "$RUNNER_TEMP/packages.json" \
+            --slurpfile releases "$RUNNER_TEMP/releases.json" --argjson open "${OPEN:-null}" --argjson closed "${closed:-null}" \
+            '{$base, packages: $packages[0].selected, releases: ($releases | add // {}), $open, $closed}' |
+            jq -f .github/update/plan.jq >"$RUNNER_TEMP/plan.json"
+          jq -r '.report[], (.notices[] | "::notice::\(.)"), (.warnings[] | "::warning::\(.)")' "$RUNNER_TEMP/plan.json"
+          jq -r '"action=\(.action)", "title=\(.title // "")", "artex-tag=\(.artexTag // "")",
+            "errors=\(if .errors == [] then "" else .errors | tojson end)"' "$RUNNER_TEMP/plan.json" >>"$GITHUB_OUTPUT"
+
+      - name: Bump the packages
+        if: steps.plan.outputs.action == 'update'
+        run: |
+          bumps=$(jq -r '.bumps[] | "\(.attr) \(.version)"' "$RUNNER_TEMP/plan.json")
+          # An explicit version: with --version=stable, nix-update also rewrites
+          # the old tag in the comments that record upstream facts at that tag.
+          while read -r attr version; do
+            nix run "$NIX_UPDATE" -- --flake --version="$version" "$attr" </dev/null
+          done <<<"$bumps"
+
+      - name: Follow ARTEX's release in its web UI and the Playwright packages
+        if: steps.plan.outputs.artex-tag != ''
+        env:
+          ARTEX_TAG: ${{ steps.plan.outputs.artex-tag }}
+        run: |
+          nix run "$NIX_UPDATE" -- --flake --version=skip --no-src artex.webui
+          nix run .#playwright-browsers.updateScript -- "$ARTEX_TAG"
+
+      - name: Describe the update
+        id: describe
+        if: steps.plan.outputs.action == 'update'
+        env:
+          TITLE: ${{ steps.plan.outputs.title }}
+          ARTEX_TAG: ${{ steps.plan.outputs.artex-tag }}
+        run: |
+          nix eval --json .#packages.x86_64-linux --apply "$(<.github/update/packages.nix)" | jq .versions >"$RUNNER_TEMP/after.json"
+          changes=$(jq -r --slurpfile before "$RUNNER_TEMP/before.json" \
+            'to_entries[] | select(.value != $before[0][.key]) | "\(.key): \($before[0][.key]) -> \(.value)"' \
+            "$RUNNER_TEMP/after.json")
+          attrs=$(jq -r '.bumps[].attr' "$RUNNER_TEMP/plan.json")
+          links=$(while read -r attr; do
+            nix eval --raw ".#$attr.meta" --apply 'meta: meta.changelog or ""'
+            echo
+          done <<<"$attrs")
+          # update-plan.nix's fixtures use ARTEX tags.
+          cites=
+          if [[ -n $ARTEX_TAG ]]; then
+            old=v$(jq -r .artex "$RUNNER_TEMP/before.json")
+            cites=$(echo "Files that cite ARTEX $old, to check against $ARTEX_TAG:"
+              { git grep -c -F "$old" -- nix ':(exclude)nix/checks/update-plan.nix' || true; } | sed -E 's/^/- /; s/:([0-9]+)$/ (\1)/')
+          fi
+          {
+            echo "message<<EOF_MESSAGE"
+            printf '%s\n\n' "$TITLE" "$changes" "$links" | cat -s
+            echo "EOF_MESSAGE"
+            echo "body<<EOF_BODY"
+            printf '%s\n\n' "$changes" "$links" "$cites" \
+              "Closing this pull request without merging skips this update. Once someone else pushes to its branch, later runs leave it alone while it is open." |
+              cat -s
+            echo "EOF_BODY"
+          } >>"$GITHUB_OUTPUT"
+
+      - name: Save the update as a patch
+        if: steps.plan.outputs.action == 'update'
+        run: |
+          git add -N .
+          git diff --binary >"$RUNNER_TEMP/update.patch"
+          if [[ ! -s $RUNNER_TEMP/update.patch ]]; then
+            echo "::error::The bump changed no file."
+            exit 1
+          fi
+
+      - uses: actions/upload-artifact@v7
+        if: steps.plan.outputs.action == 'update'
+        with:
+          name: update-patch
+          path: ${{ runner.temp }}/update.patch
+          if-no-files-found: error
+          retention-days: 1
+          overwrite: true
+
+  packages-pr:
+    needs: packages
+    if: contains(fromJSON('["close", "keep", "update"]'), needs.packages.outputs.action)
+    runs-on: octocat-microvm
+    permissions:
+      contents: write
+      pull-requests: write
+      actions: write
+      statuses: read
+    concurrency: update-packages-${{ github.ref_name }}
+    env:
+      KIND: packages
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+
+      - *branch
+
+      # Again, as the bump took minutes.
+      - *guard
+
+      - uses: actions/download-artifact@v8
+        if: steps.guard.outputs.taken != 'true' && needs.packages.outputs.action == 'update'
+        with:
+          name: update-patch
+          path: ${{ runner.temp }}
+
+      - name: Apply the update
+        if: steps.guard.outputs.taken != 'true' && needs.packages.outputs.action == 'update'
+        # The tree, not the patch: git apply --numstat names only the new path of a rename.
+        run: |
+          git apply "$RUNNER_TEMP/update.patch"
+          # An assignment, not an if: a failing git status then fails the step.
+          outside=$(git status --porcelain --no-renames --untracked-files=all | cut -c 4- | { grep -v '^nix/packages/' || true; })
+          if [[ -n $outside ]]; then
+            echo "$outside"
+            echo "::error::The patch changes files outside nix/packages."
+            exit 1
+          fi
+
+      - name: Open, update or close the pull request
+        id: pull-request
+        if: steps.guard.outputs.taken != 'true' && needs.packages.outputs.action != 'keep'
+        uses: peter-evans/create-pull-request@15733dbdfeedb4f7fdb73d13c6f5ac83b710fab8 # v8.1.2
+        with:
+          branch: ${{ env.BRANCH }}
+          delete-branch: true
+          title: ${{ needs.packages.outputs.title }}
+          commit-message: ${{ needs.packages.outputs.message }}
+          body: ${{ needs.packages.outputs.body }}
+          author: github-actions[bot] <41898282+github-actions[bot]@users.noreply.github.com>
+          labels: |
+            dependencies
+            automated
+
+      # Pull requests opened with GITHUB_TOKEN get pull_request runs only once
+      # someone approves them; a dispatched run reports a commit status instead.
+      - &dispatch
+        name: Run the CI on the pull request
+        # Closing deleted the branch, though the pull request may still list as open.
+        if: steps.guard.outputs.taken != 'true' && steps.pull-request.outputs.pull-request-operation != 'closed'
+        env:
+          # The pull request list can lag behind a push, so the head comes from
+          # create-pull-request or, where it did not run, from the branch.
+          OPERATION: ${{ steps.pull-request.outputs.pull-request-operation }}
+          NUMBER: ${{ steps.pull-request.outputs.pull-request-number }}
+          HEAD_SHA: ${{ steps.pull-request.outputs.pull-request-head-sha }}
+        run: |
+          number=$NUMBER head=$HEAD_SHA
+          if [[ -z $OPERATION ]]; then
+            number=$(gh api "repos/$GITHUB_REPOSITORY/pulls?state=open&head=$GITHUB_REPOSITORY_OWNER:$BRANCH" --jq '.[0].number // empty')
+            if [[ -n $number ]]; then
+              head=$(gh api "repos/$GITHUB_REPOSITORY/git/ref/heads/$BRANCH" --jq .object.sha)
+            fi
+          fi
+          if [[ -n $number ]]; then
+            # The status ci.yml reports for a dispatched run.
+            contexts=$(gh api "repos/$GITHUB_REPOSITORY/commits/$head/status" --jq '.statuses[].context')
+            if ! grep -qx check <<<"$contexts"; then
+              gh workflow run ci.yml --repo "$GITHUB_REPOSITORY" --ref "$BRANCH"
+            fi
+          fi
+
+  # Last, so that one unfollowable package holds back no other.
+  unfollowable-packages:
+    needs: [packages, packages-pr]
+    if: ${{ !cancelled() && needs.packages.outputs.errors != '' }}
+    runs-on: octocat-microvm
+    env:
+      ERRORS: ${{ needs.packages.outputs.errors }}
+    steps:
+      - name: Fail for the unfollowable packages
+        run: |
+          jq -r '.[] | "::error::\(.)"' <<<"$ERRORS"
+          exit 1
+
+  flake-lock:
+    # Weekly; the cron must match the second schedule above.
+    if: github.event.schedule == '53 4 * * 1' || (github.event_name == 'workflow_dispatch' && inputs.update != 'packages')
+    runs-on: octocat-microvm
+    permissions:
+      contents: write
+      pull-requests: write
+      actions: write
+      statuses: read
+    concurrency: update-flake-lock-${{ github.ref_name }}
+    env:
+      KIND: flake-lock
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - *branch
+
+      - *guard
+
+      # The id is *dispatch's; update-flake sets no outputs, and never closes.
+      - id: pull-request
+        uses: ossystems/nix-actions/update-flake@v1
+        if: steps.guard.outputs.taken != 'true'
+        with:
+          base-branch: ${{ github.ref_name }}
+          pr-title: "chore(deps): update flake.lock"
+          pr-branch: ${{ env.BRANCH }}
+          auto-merge: "false"
+
+      - *dispatch
+
+  # Otherwise a failing scheduled run only emails whoever last edited the crons.
+  failure:
+    needs: [packages, packages-pr, unfollowable-packages, flake-lock]
+    if: failure()
+    runs-on: octocat-microvm
+    permissions:
+      issues: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      TITLE: The update workflow fails
+      NEEDS: ${{ toJSON(needs) }}
+    steps:
+      - name: Open or update the issue about it
+        run: |
+          failed=$(jq -r '[to_entries[] | select(.value.result == "failure") | .key] | join(", ")' <<<"$NEEDS")
+          body="The $GITHUB_EVENT_NAME run failed in $failed: $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID
+
+          Later failures update this text. Close this issue once the workflow passes again."
+          # The bot's own: an issue someone else opened under this title is theirs.
+          issues=$(gh api --paginate "repos/$GITHUB_REPOSITORY/issues?state=open&per_page=100" \
+            --jq '.[] | select(.title == env.TITLE and .pull_request == null and .user.login == "github-actions[bot]") | .number')
+          if [[ -n $issues ]]; then
+            gh api -X PATCH "repos/$GITHUB_REPOSITORY/issues/${issues%%$'\n'*}" -f body="$body" >/dev/null
+          else
+            gh api "repos/$GITHUB_REPOSITORY/issues" -f title="$TITLE" -f body="$body" >/dev/null
+          fi
