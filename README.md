@@ -2,13 +2,15 @@
 
 Nix packages and NixOS modules for [ARTEX](https://github.com/BaaRai/ARTEX), the self-hosted pentest platform driven by an LLM, and `twin`: an isolated copy of your NixOS hosts for ARTEX to attack instead of production.
 
-Work in progress; nothing here is usable yet. [docs/plan.md](docs/plan.md) lists what is coming and in what order.
+Work in progress: the packages, the images and `services.artex` work, and `twin` does not exist yet. [docs/plan.md](docs/plan.md) lists what is coming and in what order.
 
 ## Scope
 
 - **Packages and images.** The ARTEX panel, its helper binaries, and the panel, runner, worker and egress-proxy images, built from upstream release tags.
 - **`services.artex`.** A NixOS host that runs the stack in Docker, isolated the way the upstream compose files isolate it.
 - **`twin`.** Your NixOS hosts as microVMs on one KVM host, cut off from production.
+
+To run ARTEX with `services.artex`, see [docs/services-artex.md](docs/services-artex.md).
 
 ## Upstream
 
