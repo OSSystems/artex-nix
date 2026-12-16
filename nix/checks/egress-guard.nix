@@ -306,6 +306,73 @@ let
           out=$(refuses render_state Enforce)
           [[ $out == *"unknown mode: Enforce"* ]] || fail "render_state, unknown mode: $out"
 
+          # A start in enforce on one network with one set of rules; the domains on stdin.
+          enforcing() { state_record enforce "10.0.0.0/24 - -" rules-1 "$@"; }
+          scope=$'runtime.test\napi.github.com'
+          current=$(enforcing 192.0.2.0/24 198.51.100.7/32 198.51.100.7 <<< $'runtime.test\n\napi.github.com\nruntime.test')
+          expect "state_record" \
+            "$(printf '%s\n' "cidr 192.0.2.0/24" "cidr 198.51.100.7" "domain api.github.com" "domain runtime.test" \
+              "mode enforce" "network 10.0.0.0/24 - -" "rules rules-1")" \
+            "$current"
+
+          # The reason to cut after a start that recorded $1, for one that records $current.
+          since() { cut_reason "$1" "$current"; }
+          gone="the previous start let more through"
+          expect "cut_reason, no record" "no record of the previous start" "$(since "")"
+          expect "cut_reason, no mode line" "no record of the previous start" "$(since "domain runtime.test")"
+          expect "cut_reason, same state" "" "$(since "$current")"
+          expect "cut_reason, entries added" "" "$(since "$(enforcing 198.51.100.7 <<< runtime.test)")"
+          expect "cut_reason, an address written as a /32" "" \
+            "$(cut_reason "$(enforcing 198.51.100.7/32 < /dev/null)" "$(enforcing 198.51.100.7 < /dev/null)")"
+          expect "cut_reason, from monitor" "$gone: mode monitor" \
+            "$(since "$(state_record monitor "10.0.0.0/24 - -" rules-1 192.0.2.0/24 <<< "$scope")")"
+          expect "cut_reason, from off" "$gone: mode off" \
+            "$(since "$(state_record off "10.0.0.0/24 - -" rules-1 192.0.2.0/24 <<< "$scope")")"
+          expect "cut_reason, a CIDR removed" "$gone: cidr 203.0.113.0/24" \
+            "$(since "$(enforcing 192.0.2.0/24 203.0.113.0/24 <<< "$scope")")"
+          # runtime.test still matches its names: removed all the same.
+          expect "cut_reason, a domain covered by a broader one" "$gone: domain a.runtime.test" \
+            "$(since "$(enforcing <<< $'a.runtime.test\nruntime.test')")"
+          expect "cut_reason, another network" "$gone: network 10.9.0.0/24 - -" \
+            "$(since "$(state_record enforce "10.9.0.0/24 - -" rules-1 192.0.2.0/24 <<< "$scope")")"
+          expect "cut_reason, other rules" "$gone: rules rules-0" \
+            "$(since "$(state_record enforce "10.0.0.0/24 - -" rules-0 192.0.2.0/24 <<< "$scope")")"
+          out=$(since "$(enforcing <<< $'g1.test\ng2.test\ng3.test\ng4.test\ng5.test\ng6.test\ng7.test')")
+          [[ $out == "$gone: domain g1.test, domain g2.test, "*" and 2 more" ]] || fail "cut_reason, many gone: $out"
+          # grep fails on the comparison only, then on the mode line only; cut_reason calls it.
+          # shellcheck disable=SC2329
+          out=$(grep() { if [ "$1" = -vxF ]; then return 2; fi; command grep "$@"; } && since "$current" 2> /dev/null)
+          expect "cut_reason, grep fails" "cannot compare with the previous record (grep rc=2)" "$out"
+          # shellcheck disable=SC2329
+          out=$(grep() { if [ "$1" = -q ]; then return 2; fi; command grep "$@"; } && since "$current" 2> /dev/null)
+          expect "cut_reason, grep fails on the mode line" "cannot compare with the previous record (grep rc=2)" "$out"
+
+          # As nft -j list tables lists one table; an empty $3 leaves out the comment.
+          listing_of() {
+            jq -n --arg family "$1" --arg name "$2" --arg tag "$3" \
+              '{nftables: [{metainfo: {}}, {table: ({family: $family, name: $name, handle: 1} + if $tag == "" then {} else {comment: $tag} end)}]}'
+          }
+          tag=''${closed_tag:?}
+          listing_of inet artex-egress-lock "$tag" | guarded || fail "guarded, the tagged lock"
+          listing_of inet artex-egress "$tag" | guarded || fail "guarded, the tagged table"
+          if listing_of inet artex-egress "" | guarded; then fail "guarded, an untagged table"; fi
+          if listing_of inet planted "$tag" | guarded; then fail "guarded, another table with the tag"; fi
+          if listing_of ip artex-egress "$tag" | guarded; then fail "guarded, a table of another family"; fi
+          if guarded <<< '{"nftables": [{"metainfo": {"version": "1.1.7"}}]}'; then fail "guarded, no table"; fi
+
+          dir=$(mktemp -d)
+          write_record "$dir/record" "mode enforce"
+          expect "write_record" "mode enforce" "$(cat "$dir/record")"
+          [ ! -e "$dir/record.new" ] || fail "write_record left $dir/record.new"
+          out=$(write_record "$dir/missing/record" "mode enforce") || fail "write_record, cannot write: $out"
+          [[ $out == *"WARN: cannot record this start"* ]] || fail "write_record, cannot write: $out"
+          (umask 077 && replace_file "$dir/conf" <<< "listen-address=${gateway}")
+          expect "replace_file, readable by the resolver under any umask" 644 "$(stat -c %a "$dir/conf")"
+          # shellcheck disable=SC2329
+          if (mv() { return 1; } && replace_file "$dir/conf" <<< "changed"); then fail "replace_file, mv fails: succeeded"; fi
+          [ ! -e "$dir/conf.new" ] || fail "replace_file, mv fails: left $dir/conf.new"
+          expect "replace_file, mv fails: the old file stays" "listen-address=${gateway}" "$(cat "$dir/conf")"
+
           echo "all control script tests passed"
         '';
       }
@@ -442,6 +509,14 @@ assert lib.assertMsg (
 
       specialisation.monitor.configuration.services.artex.egressGuard.mode = "monitor";
       specialisation.off.configuration.services.artex.egressGuard.mode = "off";
+      specialisation.wider.configuration.services.artex.egressGuard.scopeCidrs = [ "203.0.113.0/24" ];
+      specialisation.unfiltered-host.configuration.services.artex.egressGuard.filterHost =
+        lib.mkForce false;
+      specialisation.disabled.configuration = {
+        services.artex.egressGuard.enable = lib.mkForce false;
+        # As on a host whose own firewall is nftables: the guard's table goes in a reload.
+        networking.nftables.enable = true;
+      };
       specialisation.defaults.configuration.services.artex.egressGuard = upstreamDefaults;
       specialisation.wrong-interface.configuration.services.artex.egressGuard.interface =
         lib.mkForce "br-typo";
@@ -569,15 +644,53 @@ assert lib.assertMsg (
           return next(item["counter"]["packets"] for item in listing["nftables"] if "counter" in item)
 
 
+      def download(host, address, name):
+          """Start a slow download in the probe container; /tmp/{name}.rc gets curl's exit code."""
+          # After a cut, the client notices only when it sends: keepalive probes make it send.
+          guard.succeed(
+              f"docker exec -d probe sh -c 'curl -s --keepalive-time 1 -o /tmp/{name} http://{host}/slow;"
+              f" echo $? > /tmp/{name}.rc'"
+          )
+          internet.wait_until_succeeds(f"ss -Htn state established | grep -q '{address}:80 '", timeout=30)
+          guard.wait_until_succeeds(f"docker exec probe test -s /tmp/{name}", timeout=30)
+
+
+      def cut_off(name):
+          guard.wait_until_succeeds(f"docker exec probe test -s /tmp/{name}.rc", timeout=30)
+          rc = guard.succeed(f"docker exec probe cat /tmp/{name}.rc").strip()
+          assert rc != "0", f"the download {name} finished"
+
+
+      def kept(name):
+          """Assert that the download still runs, then end it."""
+          # Long enough for the client to notice a cut.
+          guard.succeed("sleep 5")
+          rc, out = guard.execute(f"docker exec probe cat /tmp/{name}.rc")
+          assert rc != 0, f"the download {name} ended with curl exit code {out.strip()}"
+          size = int(guard.succeed(f"docker exec probe stat -c %s /tmp/{name}"))
+          guard.wait_until_succeeds(f"[ $(docker exec probe stat -c %s /tmp/{name}) -gt {size} ]", timeout=30)
+          guard.succeed(f"docker exec probe test ! -e /tmp/{name}.rc", f"docker exec probe pkill -f '/tmp/{name} '")
+
+
+      def switch(to=None, check=True):
+          """Switch to the test's configuration, or to its specialisation `to`."""
+          system = "${nodes.guard.system.build.toplevel}" + (f"/specialisation/{to}" if to else "")
+          command = f"{system}/bin/switch-to-configuration test"
+          if check:
+              guard.succeed(command)
+          else:
+              guard.execute(command)
+
+
       start_all()
       internet.wait_for_unit("dnsmasq.service")
       internet.wait_for_unit("nginx.service")
       guard.wait_for_unit("docker.service")
       guard.wait_for_unit("artex-egress-guard.service")
       # From the control script, so that the checks follow the files wherever they are kept.
-      STATE, SAVED = (
-          guard.succeed(f"grep -oP '^{name}=\\K.*' ${lib.getExe nodes.guard.system.build.artexEgressGuardCtl}").strip()
-          for name in ["state_file", "saved_file"]
+      RECORD, STATE, SAVED, LOCK = (
+          guard.succeed(f"grep -oP '^{name}=\\K.*' {CTL}").strip()
+          for name in ["record_file", "state_file", "saved_file", "lock_file"]
       )
 
       with subtest("Docker's rules and the guard's are separate nf_tables tables"):
@@ -708,23 +821,60 @@ assert lib.assertMsg (
           reaches(SITE["scopeRuntime"], SITE["scopeRuntime"])
           guard.succeed("journalctl -u artex-egress-guard -o cat | grep 'skipped fd00::/8'")
 
+      # Downloads from allowed.test: its address is allowed by a DNS answer, and a restart empties the
+      # allow set, so a cut connection cannot come back.
+      with subtest("a restart with the same scope keeps open connections"):
+          download("allowed.test", SITE["allowed"], "same-scope")
+          guard.succeed("systemctl restart artex-egress-guard")
+          kept("same-scope")
+
+      with subtest("a restart that only adds a scope entry keeps open connections"):
+          download("allowed.test", SITE["allowed"], "added-entry")
+          guard.succeed(f"echo 198.51.100.0/24 >> {SCOPE_DIR}/scope-cidrs.txt", "systemctl restart artex-egress-guard")
+          kept("added-entry")
+
       with subtest("a restart that revokes a scope entry cuts the connections open to it"):
-          # After the cut, the client notices only when it sends: keepalive probes make it send.
-          guard.succeed(
-              "docker exec -d probe sh -c 'curl -s --keepalive-time 1 -o /dev/null"
-              f" http://{SITE['scopeRuntime']}/slow; echo $? > /tmp/slow.rc'"
-          )
-          internet.wait_until_succeeds(f"ss -Htn state established | grep -q '{SITE['scopeRuntime']}:80 '", timeout=30)
+          download(SITE["scopeRuntime"], SITE["scopeRuntime"], "revoked")
           guard.succeed(f"printf 'fd00::/8\\n' > {SCOPE_DIR}/scope-cidrs.txt", "systemctl restart artex-egress-guard")
-          guard.wait_until_succeeds("docker exec probe test -s /tmp/slow.rc", timeout=30)
-          rc = guard.succeed("docker exec probe cat /tmp/slow.rc").strip()
-          assert rc != "0", "the download from the revoked address finished"
+          cut_off("revoked")
+          guard.succeed(
+              f"journalctl -u artex-egress-guard -o cat | grep -F 'let more through: cidr {SITE['scopeRuntime']}'"
+          )
           refused(SITE["scopeRuntime"])
           guard.succeed(
               f"printf '{SITE['scopeRuntime']}\\nfd00::/8\\n' > {SCOPE_DIR}/scope-cidrs.txt",
               "systemctl restart artex-egress-guard",
           )
           reaches(SITE["scopeRuntime"], SITE["scopeRuntime"])
+
+      with subtest("a rebuild that only adds a scope entry keeps open connections, and one that removes it cuts them"):
+          download("allowed.test", SITE["allowed"], "rebuild-added")
+          switch("wider")
+          guard.succeed("journalctl -u artex-egress-guard -o cat | grep 'scope CIDRs: 2 configured'")
+          kept("rebuild-added")
+          download("allowed.test", SITE["allowed"], "rebuild-removed")
+          switch()
+          cut_off("rebuild-removed")
+
+      with subtest("a rebuild that changes only the guard's rules cuts open connections"):
+          download("allowed.test", SITE["allowed"], "other-rules")
+          switch("unfiltered-host")
+          cut_off("other-rules")
+          guard.succeed("journalctl -u artex-egress-guard -o cat | grep 'let more through: rules '")
+          switch()
+
+      with subtest("a start that cannot write its record still applies its rules"):
+          guard.succeed(f"mkdir {RECORD}.new", "systemctl restart artex-egress-guard")
+          guard.succeed("journalctl -u artex-egress-guard -o cat | grep 'WARN: cannot record this start'")
+          refused("blocked.test")
+          reaches("allowed.test", SITE["allowed"])
+          guard.succeed(f"rmdir {RECORD}.new", "systemctl restart artex-egress-guard")
+
+      with subtest("the resolver's user cannot redirect the record of a start"):
+          # The start writes the record as root.
+          as_resolver(f"ln -s /etc/planted {RECORD}.new")
+          guard.succeed("systemctl restart artex-egress-guard")
+          guard.fail("test -e /etc/planted")
 
       with subtest("the resolver's user cannot redirect the firewall's save or feed the guard's reload"):
           # Root saves the allow set on a firewall reload, and the guard's reload hands the state to nft.
@@ -736,14 +886,10 @@ assert lib.assertMsg (
           reaches("allowed.test", SITE["allowed"])
           refused("blocked.test")
 
-      # A unit that systemd-run starts has the manager's PATH, where flock looks for sleep.
-      guard.succeed("systemctl set-environment PATH=/run/current-system/sw/bin")
-
       with subtest("the firewall's save waits for a step of the guard in progress"):
-          lock = guard.succeed(f"grep -oP '^lock_file=\\K.*' {CTL}").strip()
-          # Held as a step of the guard holds it.
-          guard.succeed(f"systemd-run --unit=held-lock flock {lock} sleep 60")
-          guard.wait_until_fails(f"flock -n {lock} true", timeout=30)
+          # Held as a step of the guard holds it. Units get the manager's PATH, where flock finds no sleep.
+          guard.succeed(f"systemd-run -E PATH=/run/current-system/sw/bin --unit=held-lock flock {LOCK} sleep 60")
+          guard.wait_until_fails(f"flock -n {LOCK} true", timeout=30)
           rc, out = guard.execute(f"timeout 3 {CTL} save 2>&1")
           assert rc == 124, f"the save did not wait for the step in progress: {rc}: {out}"
           guard.succeed("systemctl stop held-lock", f"timeout 30 {CTL} save")
@@ -797,6 +943,13 @@ assert lib.assertMsg (
           guard.succeed(f"sed -i '/bad/d' {SCOPE_DIR}/scope-domains.txt", "systemctl restart artex-egress-guard")
           reaches("allowed.test", SITE["allowed"])
 
+      with subtest("a start after one that failed with egress closed keeps open connections"):
+          download("allowed.test", SITE["allowed"], "failed-start")
+          guard.succeed(f"echo 'bad/entry' >> {SCOPE_DIR}/scope-domains.txt")
+          guard.fail("systemctl restart artex-egress-guard")
+          guard.succeed(f"sed -i '/bad/d' {SCOPE_DIR}/scope-domains.txt", "systemctl restart artex-egress-guard")
+          kept("failed-start")
+
       with subtest("with the resolver down, nothing new gets out"):
           traffic_before = internet_traffic()
           guard.succeed("systemctl stop artex-egress-guard")
@@ -826,6 +979,24 @@ assert lib.assertMsg (
               reaches(SITE["scopeRuntime"], SITE["scopeRuntime"])
               refused("blocked.test")
           guard.succeed("journalctl -u artex-egress-guard -o cat | grep 'rules re-applied'")
+
+      with subtest("a firewall restart keeps open connections, unless egress went unguarded meanwhile"):
+          download("allowed.test", SITE["allowed"], "firewall-restart")
+          guard.succeed("systemctl restart nftables")
+          guard.wait_for_unit("artex-egress-guard.service")
+          kept("firewall-restart")
+          download("allowed.test", SITE["allowed"], "unguarded")
+          # As when the firewall stops while the guard is disabled: no lock holds egress.
+          guard.succeed("systemctl stop nftables", "nft delete table inet artex-egress-lock")
+          guard.succeed("systemctl start artex-egress-guard")
+          cut_off("unguarded")
+
+      with subtest("a table without the guard's comment does not vouch for the record"):
+          download("allowed.test", SITE["allowed"], "untagged")
+          # As a guard from before the record creates it, or anyone else.
+          guard.succeed("nft delete table inet artex-egress", "nft add table inet artex-egress")
+          guard.succeed("systemctl reload nftables", "systemctl restart artex-egress-guard")
+          cut_off("untagged")
 
       with subtest("a firewall reload keeps the addresses allowed before"):
           # As for a client that keeps its answer: no new DNS query after the reload.
@@ -857,7 +1028,7 @@ assert lib.assertMsg (
           reaches("allowed.test", SITE["allowed"])
 
       with subtest("monitor mode logs but allows"):
-          guard.succeed("/run/current-system/specialisation/monitor/bin/switch-to-configuration test")
+          switch("monitor")
           guard.wait_for_unit("artex-egress-guard.service")
           reaches("blocked.test", SITE["blocked"])
           logged("monitor", SITE["blocked"])
@@ -907,15 +1078,38 @@ assert lib.assertMsg (
               f" | curl -gsS -H Expect: -T - http://[{bridge_ll}%25eth0]:{HOLD_PORT}/'"
           )
           guard.wait_until_succeeds("test -s /tmp/held", timeout=30)
-          guard.succeed("${nodes.guard.system.build.toplevel}/bin/switch-to-configuration test")
+          switch()
           guard.wait_until_succeeds("nft list chain inet artex-egress gate | grep -q mode-enforce", timeout=30)
           held = guard.succeed("sleep 1; stat -c %s /tmp/held")
           guard.succeed("sleep 3")
           assert guard.succeed("stat -c %s /tmp/held") == held, "the connection opened in monitor mode still reaches the host"
           guard.execute("docker exec probe killall curl")
 
+      with subtest("a connection opened in monitor mode is cut at the switch to enforce"):
+          switch("monitor")
+          download(SITE["outside"], SITE["outside"], "monitored")
+          switch()
+          cut_off("monitored")
+
+      with subtest("a connection opened after a failed start in monitor mode is cut at the switch to enforce"):
+          guard.succeed(f"echo 'bad/entry' >> {SCOPE_DIR}/scope-domains.txt")
+          # The guard fails to start, so the switch reports an error; egress stays open meanwhile.
+          switch("monitor", check=False)
+          guard.fail(f"test -e {RECORD}")
+          download(SITE["outside"], SITE["outside"], "failed-monitor")
+          guard.succeed(f"sed -i '/bad/d' {SCOPE_DIR}/scope-domains.txt")
+          switch()
+          cut_off("failed-monitor")
+
+      with subtest("a connection opened while the guard was disabled is cut when it is enabled again"):
+          switch("disabled")
+          guard.fail("nft list table inet artex-egress")
+          download(SITE["outside"], SITE["outside"], "disabled")
+          switch()
+          cut_off("disabled")
+
       with subtest("off mode installs no rules"):
-          guard.succeed("${nodes.guard.system.build.toplevel}/specialisation/off/bin/switch-to-configuration test")
+          switch("off")
           guard.wait_for_unit("artex-egress-guard.service")
           guard.fail("nft list chain inet artex-egress forward")
           reaches("blocked.test", SITE["blocked"])
@@ -925,7 +1119,7 @@ assert lib.assertMsg (
           assert rc != 0, f"DNS is still redirected in off mode: {out}"
 
       with subtest("with no scope entries and no mode, the guard only monitors"):
-          guard.succeed("${nodes.guard.system.build.toplevel}/specialisation/defaults/bin/switch-to-configuration test")
+          switch("defaults")
           guard.wait_for_unit("artex-egress-guard.service")
           guard.succeed("journalctl -u artex-egress-guard -o cat | grep 'mode not set and the scope lists are empty: monitor'")
           guard.fail("nft list chain inet artex-egress input")
@@ -933,7 +1127,7 @@ assert lib.assertMsg (
           logged("monitor", SITE["outside"])
 
       with subtest("enforce set explicitly, with the network matched by source address"):
-          guard.succeed("${nodes.guard.system.build.toplevel}/specialisation/enforce/bin/switch-to-configuration test")
+          switch("enforce")
           guard.wait_for_unit("artex-egress-guard.service")
           guard.succeed("journalctl -u artex-egress-guard -o cat | grep 'neither interface nor subnet6 is set'")
           guard.fail("nft list table inet artex-egress | grep -q iifname")
@@ -944,9 +1138,7 @@ assert lib.assertMsg (
 
       with subtest("a wrong interface name fails the start, and egress stays closed"):
           # The unit fails, so the switch reports an error.
-          guard.execute(
-              "${nodes.guard.system.build.toplevel}/specialisation/wrong-interface/bin/switch-to-configuration test"
-          )
+          switch("wrong-interface", check=False)
           guard.wait_until_succeeds(
               f"journalctl -u artex-egress-guard -o cat | grep -q 'is on {BRIDGE}, not on the interface set, br-typo'",
               timeout=30,
