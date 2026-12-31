@@ -27,8 +27,8 @@ buildNpmPackage {
   # Temporary: until ARTEX sets generateBuildId (not reported upstream yet).
   postPatch = ''
     substituteInPlace next.config.mjs --replace-fail \
-      'const nextConfig = {' \
-      'const nextConfig = { generateBuildId: () => "artex-${version}",'
+      'export default nextConfig;' \
+      'export default { ...nextConfig, generateBuildId: () => "artex-${version}" };'
   '';
 
   npmBuildScript = "build:static";
