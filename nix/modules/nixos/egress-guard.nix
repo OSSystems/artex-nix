@@ -332,6 +332,14 @@ let
   # dnsmasq fills the set only from upstream answers, not its cache: cap TTLs at half the timeout.
   cacheTtl = toString (lib.max 1 (cfg.timeout / 2));
 
+  # In a start's record: an answer that a start allows and the next refuses is a reason to cut.
+  rebindRecord = pkgs.writeText "${unit}-rebind.txt" (
+    if cfg.dnsRebindProtection then
+      lib.concatMapStrings (domain: "rebind ${domain}\n") cfg.rebindDomains
+    else
+      "rebind any\n"
+  );
+
   staticConf = pkgs.writeText "${unit}-dnsmasq.conf" (
     ''
       listen-address=${cfg.gateway}
@@ -344,6 +352,10 @@ let
       log-queries=extra
       pid-file=
     ''
+    + lib.optionalString cfg.dnsRebindProtection (
+      "stop-dns-rebind\n"
+      + lib.concatMapStrings (domain: "rebind-domain-ok=/${domain}/\n") cfg.rebindDomains
+    )
     + lib.optionalString (cfg.upstreamServers != [ ]) (
       "no-resolv\n" + lib.concatMapStrings (server: "server=${server}\n") cfg.upstreamServers
     )
@@ -630,6 +642,7 @@ let
         current=$(
           { cat ${staticDomainsList}; echo "$domains"; } |
             state_record "$mode" "$network" "$rules_hash" "''${static_cidrs[@]}" "''${elements[@]}"
+          cat ${rebindRecord}
         )
         if [ "$mode" = enforce ]; then
           reason=$(cut_reason "$previous" "$current")
@@ -957,6 +970,31 @@ in
         warning. Any other malformed entry stops the guard, which leaves
         egress closed; in `monitor` and `off`, egress stays open and DNS is
         not redirected.
+      '';
+    };
+
+    dnsRebindProtection = lib.mkOption {
+      type = lib.types.bool;
+      default = true;
+      description = ''
+        Drop DNS answers from the upstream servers that give a private,
+        loopback or link-local address, so that an allowed name cannot open a
+        way into the host's own networks. An internal target then needs its
+        address in {option}`services.artex.egressGuard.scopeCidrs`, or its
+        domain in {option}`services.artex.egressGuard.rebindDomains`. Turning
+        this off is upstream's `EGRESS_ALLOW_DNS_REBIND=1`.
+      '';
+    };
+
+    rebindDomains = lib.mkOption {
+      type = lib.types.listOf domainType;
+      default = [ ];
+      example = [ "corp.example.com" ];
+      description = ''
+        Domain suffixes that may resolve to private addresses, for internal
+        targets: upstream's `EGRESS_REBIND_DOMAINS`. This does not allow a
+        domain: list it in the scope too. Whoever controls the DNS of such a
+        domain can open any private address, so list only your own.
       '';
     };
 

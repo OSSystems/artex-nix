@@ -31,6 +31,8 @@ let
     scope = "192.168.1.30";
     scopeRuntime = "192.168.1.31";
     outside = "192.168.1.40";
+    # Resolved for an allowed name that may not resolve to a private address.
+    rebind = "192.168.1.50";
   };
 
   # The clouds' metadata service, and a client in CGNAT, as Tailscale's are: both in the never set.
@@ -474,6 +476,7 @@ assert lib.assertMsg (
             "/runtime.test/${site.runtime}"
             "/blocked.test/${site.blocked}"
             "/metadata.test/${metadata}"
+            "/rebind.example/${site.rebind}"
           ];
           # Cacheable far longer than the guard keeps an address.
           host-record = "cached.test,${site.cached},3600";
@@ -516,7 +519,10 @@ assert lib.assertMsg (
           "allowed.test"
           "cached.test"
           "metadata.test"
+          "rebind.example"
         ];
+        # The test's sites are in 192.168.1.0/24.
+        rebindDomains = [ "test" ];
         scopeCidrs = [ "${site.scope}/32" ];
         scopeListsDir = "/var/lib/egress-scope";
         upstreamServers = [ nodes.internet.networking.primaryIPAddress ];
@@ -812,6 +818,15 @@ assert lib.assertMsg (
           leaked = counted("forged")
           assert leaked == 0, f"{leaked} packets from {FORGED} reached the internet host"
           guard.succeed("docker rm -f forger")
+
+      with subtest("an allowed name that resolves to a private address gets no answer, and does not allow it"):
+          out = guard.succeed(f"docker exec probe dig +short @{GATEWAY} rebind.example")
+          assert out.strip() == "", f"rebind.example got an answer: {out}"
+          # dnsmasq does not filter the answer to ANY; it must not fill the set with it either.
+          guard.succeed(f"docker exec probe dig +short @{GATEWAY} rebind.example ANY")
+          guard.succeed("journalctl -u artex-egress-guard -o cat | grep -i 'DNS-rebind attack detected: rebind.example'")
+          assert SITE["rebind"] not in allow_set(), "the private address was allowed"
+          refused(SITE["rebind"])
 
       with subtest("the metadata service is refused, though its name is allowed"):
           refused("metadata.test")
