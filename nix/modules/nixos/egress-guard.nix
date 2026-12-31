@@ -78,6 +78,17 @@ let
     "oast.me"
   ];
 
+  # Upstream's artex_never: loopback, unspecified, link-local with the clouds' metadata service,
+  # CGNAT with Alibaba Cloud's, and Azure's and Oracle Cloud's. No scope opens them.
+  neverCidrs = [
+    "0.0.0.0/8"
+    "127.0.0.0/8"
+    "169.254.0.0/16"
+    "100.64.0.0/10"
+    "168.63.129.16"
+    "192.0.0.192"
+  ];
+
   # `open` is monitor while the guard is not running: no DNS redirect, since no resolver answers.
   verdicts = {
     closed = "drop";
@@ -117,7 +128,18 @@ let
   idleState = if failsClosed then "closed" else "open";
   initialGate = gateRules idleState;
 
+  # Replies to CGNAT first, where a published port's clients may be, as Tailscale's are. To the
+  # rest of @never not even those: a forged request from a metadata service's address would
+  # otherwise open the way to it. 100.100.100.200 is Alibaba Cloud's. Then @never, for open
+  # connections too. Upstream has no return for the network's own open connections, to end those
+  # to revoked scope; here a start that revokes cuts them (cut_reason).
   modeRules = mode: ''
+    ct direction reply ct state established,related ip daddr 100.64.0.0/10 ip daddr != 100.100.100.200 return
+    ip daddr @never ${logRule "never"}
+    ${lib.optionalString (mode == "enforce") ''
+      ip daddr @never meta l4proto tcp reject with tcp reset
+      ip daddr @never reject
+    ''}
     ct state established,related return
     ip daddr @allow return
     ip daddr @scope return
@@ -195,6 +217,12 @@ let
 
   tableContentWith = scopeCidrs: ''
     ${lib.optionalString failsClosed ''comment "${closedTag}"''}
+
+    set never {
+      type ipv4_addr
+      flags interval
+      elements = { ${lib.concatStringsSep ", " neverCidrs} }
+    }
 
     set allow {
       type ipv4_addr
@@ -758,6 +786,9 @@ in
           the allowlist are logged (kernel log prefix `ARTEX-EGRESS-enforce`)
           and rejected.
         - `monitor`: they are logged (`ARTEX-EGRESS-monitor`) and let through.
+        - Whatever the allowlist and the scope say, connections to loopback,
+          link-local and CGNAT addresses and to the clouds' metadata services
+          are logged as `ARTEX-EGRESS-never`, and rejected in `enforce`.
         - `off`: no rules at all. The resolver still answers and logs queries.
         - `null`: `enforce` when a scope list
           ({option}`services.artex.egressGuard.scopeDomains`,
