@@ -1,5 +1,10 @@
 # Tests of the egress-guard module.
-{ pkgs, flake, ... }:
+{
+  pkgs,
+  flake,
+  perSystem,
+  ...
+}:
 let
   inherit (pkgs) lib;
 
@@ -380,15 +385,12 @@ let
     mkdir $out
   '';
 
-  # Temporary: until the ARTEX source is packaged; then read the list from it, so bumps recheck it.
-  upstreamBaseDomains = pkgs.fetchurl {
-    url = "https://raw.githubusercontent.com/BaaRai/ARTEX/v0.7.2/egress-guard/lists/base-domains.txt";
-    hash = "sha256-TSXS1NqBdGSPIzLWJNSQOwv5gnLQkQFzDaMyQaVGOVw=";
-  };
+  # From the packaged source, so that a bump of ARTEX checks the lists again.
+  guardSource = "${perSystem.self.artex.src}/egress-guard";
 
   baseDomainsTest = pkgs.runCommand "egress-guard-base-domains" { } ''
     # The subshell keeps the script's shell options and PATH from the build's shell.
-    (source ${ctl} && read_list ${upstreamBaseDomains}) | sort > upstream
+    (source ${ctl} && read_list ${guardSource}/lists/base-domains.txt) | sort > upstream
     printf '%s\n' ${lib.escapeShellArgs (evalWith [ ]).services.artex.egressGuard.baseDomains} \
       | sort > module
     diff -u upstream module
