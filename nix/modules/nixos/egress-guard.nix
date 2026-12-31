@@ -42,7 +42,7 @@ let
   domainType = lib.types.strMatching domainRegex;
   cidrType = lib.types.strMatching cidrRegex;
 
-  # Upstream's egress-guard/lists/base-domains.txt, ARTEX v0.7.2.
+  # Upstream's egress-guard/lists/base-domains.txt, ARTEX v0.7.3.
   upstreamBaseDomains = [
     "api.deepseek.com"
     "api.anthropic.com"
