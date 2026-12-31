@@ -1,5 +1,5 @@
 # The ARTEX egress guard reimplemented in native nftables, in place of upstream's egress-guard
-# container (BaaRai/ARTEX v0.7.2, egress-guard/, AGPL-3.0). Its log prefix, mode and
+# container (BaaRai/ARTEX v0.7.3, egress-guard/, AGPL-3.0). Its log prefix, mode and
 # setup-failure phrases and report layout are upstream's word for word, to match its docs.
 {
   config,
@@ -89,6 +89,20 @@ let
     "192.0.0.192"
   ];
 
+  # Not public either, and not in dnsmasq's private_net: a DNS answer does not open these, only a
+  # scope CIDR. Nor the private ranges, should an answer with one get past the resolver.
+  notByName = [
+    "192.0.0.0/24"
+    "198.18.0.0/15"
+    "224.0.0.0/4"
+    "240.0.0.0/4"
+  ]
+  ++ lib.optionals (cfg.dnsRebindProtection && cfg.rebindDomains == [ ]) [
+    "10.0.0.0/8"
+    "172.16.0.0/12"
+    "192.168.0.0/16"
+  ];
+
   # `open` is monitor while the guard is not running: no DNS redirect, since no resolver answers.
   verdicts = {
     closed = "drop";
@@ -142,7 +156,7 @@ let
       ip daddr @never reject
     ''}
     ct state established,related return
-    ip daddr @allow return
+    ip daddr != @not-by-name ip daddr @allow return
     ip daddr @scope return
     ip daddr @scope-runtime return
     ${logRule mode}
@@ -230,6 +244,12 @@ let
       type ipv4_addr
       flags interval
       elements = { ${lib.concatStringsSep ", " neverCidrs} }
+    }
+
+    set not-by-name {
+      type ipv4_addr
+      flags interval
+      elements = { ${lib.concatStringsSep ", " notByName} }
     }
 
     set allow {
@@ -983,6 +1003,9 @@ in
         address in {option}`services.artex.egressGuard.scopeCidrs`, or its
         domain in {option}`services.artex.egressGuard.rebindDomains`. Turning
         this off is upstream's `EGRESS_ALLOW_DNS_REBIND=1`.
+
+        With or without it, a name never opens multicast, benchmarking and
+        reserved addresses: only a scope CIDR does.
       '';
     };
 
@@ -1109,7 +1132,7 @@ in
 
     systemd.services.${unit} = {
       description = "ARTEX egress guard";
-      documentation = [ "https://github.com/BaaRai/ARTEX/blob/v0.7.2/egress-guard/README.md" ];
+      documentation = [ "https://github.com/BaaRai/ARTEX/blob/v0.7.3/egress-guard/README.md" ];
       wantedBy = [ "multi-user.target" ];
       requires = [ "nftables.service" ];
       # After Docker, so the bridge of a network it creates at start exists for the interface check.
