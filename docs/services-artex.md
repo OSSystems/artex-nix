@@ -79,6 +79,12 @@ The panel reads its skills from `skills`. At each start, a skill there follows t
 
 The runner mounts the same directory read-only in each worker, so an edit also changes what tasks run.
 
+## Upgrading from ARTEX before v0.7.3
+
+The runner refuses the task networks that earlier versions made, while their containers are there. So at its start, `artex-runner` removes each of those networks and its task's containers, which ends the commands that still run in them. The task's next command makes new ones. The workspaces in `data/tasks` stay.
+
+The panel migrates the database at its first start, and an earlier version does not start on a migrated one. Back up the database and `/var/lib/artex/keys` first.
+
 ## Turning it off
 
 With `enable = false`, or with the module gone, a switch stops its units, as a shutdown does. The stop of `artex-tasks-firewall` stops the tasks' workers and egress proxies before it removes the table. A stop or a restart of it by hand does the same, and the runner then starts a task's worker again at the task's next command. The database and `/var/lib/artex` stay, and the runner's binds until a reboot.

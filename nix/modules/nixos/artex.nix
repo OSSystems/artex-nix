@@ -359,6 +359,21 @@ let
     docker ps --quiet --filter label=artex.managed_by=artex-runner | xargs -r docker stop
   '';
 
+  # sandbox/docker.go (v0.7.3), checkNetwork: the runner refuses a task network without isolated
+  # gateways, which it made before v0.7.3, while containers are on it. A task's workspace is on
+  # this host, and its next command makes its network and containers again.
+  dropOldTaskNetworks = dockerScript "drop-old-task-networks" (with pkgs; [ findutils ]) ''
+    docker network ls --quiet --filter label=artex.managed_by=artex-runner --filter label=artex.task \
+      | xargs -r docker network inspect --format '{{.Id}} {{.Name}} {{index .Labels "artex.task"}} {{with index .Options "com.docker.network.bridge.gateway_mode_ipv4"}}{{.}}{{end}}' \
+      | while read -r id name task mode; do
+        [ -z "$mode" ] || continue
+        echo "$name is from ARTEX before v0.7.3: removing it and its task's containers"
+        docker ps --all --quiet --filter label=artex.managed_by=artex-runner --filter "label=artex.task=$task" \
+          | xargs -r docker rm --force > /dev/null
+        docker network rm "$id" > /dev/null || echo "cannot remove $name: task $task fails until it is gone" >&2
+      done
+  '';
+
   setup =
     dockerScript "setup"
       (
@@ -1065,6 +1080,7 @@ in
           RuntimeDirectory = "artex-runner";
           SyslogIdentifier = "artex-runner";
           ExecStartPre = [
+            (lib.getExe dropOldTaskNetworks)
             # A switch that changes Docker reloads the rule while Docker is stopped; the runner
             # starts again after Docker, and before any worker: the rule gets the networks here.
             (lib.getExe loadTasksFirewall)
