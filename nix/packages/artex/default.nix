@@ -53,12 +53,12 @@ pkgs.buildGo126Module (finalAttrs: {
   # TestSandboxShellRealTmuxIntegration fails without a UTF-8 locale.
   LANG = "C.UTF-8";
   skippedTests = [
-    # They run bash under the worker's Landlock policy, which does not cover /nix/store. The
-    # artex-sandbox check runs commands under that policy, in the worker image.
+    # The artex-sandbox check runs these. Three run bash under the worker's Landlock policy, which
+    # does not cover /nix/store: they run in the worker image.
     "TestExecModeAppliesWorkerPolicy"
     "TestExecModePolicyIsInheritedByDetachedChild"
     "TestExecModeRequiredEnforces"
-    # It sets a directory's setgid bit, which Nix's build sandbox refuses.
+    # This one sets a directory's setgid bit, which Nix's build sandbox refuses.
     "TestShareWithExecGroupSkipsSocketsAndFIFOs"
   ];
   checkPhase = ''

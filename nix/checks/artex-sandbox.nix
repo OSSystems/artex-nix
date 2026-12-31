@@ -62,6 +62,24 @@ let
         openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes -days 3650 \
           -subj /CN=artex-test-capture -keyout /dev/null -out $out
       '';
+
+  # Upstream's tests that Nix's build sandbox cannot run (artex's skippedTests), as programs.
+  goTests = perSystem.self.artex.overrideAttrs {
+    pname = "artex-sandbox-go-tests";
+    inherit (perSystem.self.artex) goModules;
+    buildPhase = ''
+      runHook preBuild
+      mkdir -p $out/bin
+      for package in cmd/artex-exec-wrap landlock server; do
+        go test -c -tags=embedui -vet=off -o "$out/bin/''${package##*/}.test" ./$package
+      done
+      runHook postBuild
+    '';
+    doCheck = false;
+    dontInstall = true;
+    doInstallCheck = false;
+    allowedReferences = null;
+  };
 in
 pkgs.testers.runNixOSTest {
   name = "artex-sandbox";
@@ -199,6 +217,7 @@ pkgs.testers.runNixOSTest {
       AUDIT = "/var/lib/artex/data/egress-audit"
       CAPTURE_CA = open("${captureCA}").read()
       CAPTURE_TOKEN = "sandbox-capture-token"
+      GO_TESTS = "${goTests}/bin"
       TOPLEVEL = "${toplevel}"
       TASK_CONTAINERS = "docker ps --quiet --filter label=artex.managed_by=artex-runner"
 
@@ -290,6 +309,12 @@ pkgs.testers.runNixOSTest {
           return [json.loads(line) for line in machine.succeed(f"cat {AUDIT}/{task}/egress.jsonl").splitlines()]
 
 
+      def passed(output, tests):
+          """Each of the Go tests ran and passed."""
+          for test in tests:
+              assert f"--- PASS: {test} " in output, f"{test} did not pass:\n{output}"
+
+
       def switch(specialisation):
           """Switch to one of the test's specialisations, and wait for the panel."""
           rc, out = machine.execute(f"{TOPLEVEL}/specialisation/{specialisation}/bin/switch-to-configuration test 2>&1")
@@ -360,6 +385,22 @@ pkgs.testers.runNixOSTest {
           assert results["ROOT_LIST"] != "0", f"no Landlock policy applies: {results}"
           assert results["STORE_LIST"] == results["FRIDA"] == results["ADB"] == "0", results
           assert results["PYTHON"] == "requests" and results["SURFACE"] not in ("126", "127"), results
+
+      with subtest("upstream's tests of the Landlock policy pass in the worker image"):
+          for name, tests in [
+              ("landlock", ["TestWorkerPolicyTable"]),
+              ("artex-exec-wrap", ["TestExecModeAppliesWorkerPolicy", "TestExecModePolicyIsInheritedByDetachedChild", "TestExecModeRequiredEnforces"]),
+          ]:
+              # With ARTEX_LANDLOCK_TEST, a test that cannot run fails, rather than skip.
+              out = machine.succeed(
+                  "docker run --rm --pull=never --network none --user 10001:10001 --cap-drop ALL --security-opt no-new-privileges"
+                  f" -e ARTEX_LANDLOCK_TEST=1 -v {GO_TESTS}/{name}.test:/usr/local/bin/go.test:ro {WORKER_IMAGE} go.test -test.v 2>&1"
+              )
+              passed(out, tests)
+
+      with subtest("upstream's test that shares a directory with the executor passes, as an ordinary user"):
+          test = "TestShareWithExecGroupSkipsSocketsAndFIFOs"
+          passed(machine.succeed(f"cd /tmp && runuser -u nobody -- {GO_TESTS}/server.test -test.v -test.run '^{test}$' 2>&1"), [test])
 
       with subtest("the worker has the panel's skills, as edited on this host, and cannot change them"):
           skill = machine.succeed("ls /var/lib/artex/skills").split()[0]
