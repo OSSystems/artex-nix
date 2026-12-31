@@ -183,6 +183,15 @@ pkgs.testers.runNixOSTest {
         }
       );
 
+      # The test switches to it: the other firewall, with the reverse-path filter at its strictest.
+      specialisation.nftables.configuration.networking = {
+        nftables = {
+          enable = true;
+          flushRuleset = false;
+        };
+        firewall.checkReversePath = "strict";
+      };
+
       # The test switches to it: other pools, as a rebuild may give.
       specialisation.pools.configuration.services.artex.dockerAddressPools = [
         {
@@ -651,5 +660,16 @@ pkgs.testers.runNixOSTest {
           no_ssh(run(TOKEN, "fresh", f"banner SSH {address} 22"))
           run(TOKEN, "rebooted", "echo DONE=1")
           machine.succeed("test -d /var/lib/artex/data/tasks/rebooted")
+
+      with subtest("with the nftables firewall and a strict reverse-path filter, tasks reach their scope, and not the host"):
+          switch("nftables")
+          machine.succeed("systemctl is-active nftables.service")
+          machine.succeed("nft list chain inet nixos-fw rpfilter-allow | grep -F 'ARTEX task networks'")
+          in_scope = 'echo "IN=$(curl -sS --max-time 8 http://inscope.test/)"; probe OUT http://outscope.test/'
+          results = run(TOKEN, "nftables", in_scope, domains=["inscope.test"])
+          assert results["IN"] == f"ok {SITE['inscope']}", results
+          refused(results, "OUT")
+          _, address = host_on_bridge("nftables")
+          no_ssh(run(TOKEN, "nftables", f"banner SSH {address} 22", domains=["inscope.test"]))
     '';
 }
