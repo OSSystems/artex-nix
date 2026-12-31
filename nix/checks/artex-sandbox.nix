@@ -506,6 +506,26 @@ pkgs.testers.runNixOSTest {
           machine.succeed("systemctl start artex-runner artex-panel")
           machine.wait_until_succeeds("docker exec artex true", timeout=60)
 
+      with subtest("a task from ARTEX before v0.7.3 runs on after an upgrade, on an isolated network, with its workspace"):
+          label = "--label artex.managed_by=artex-runner --label artex.task=old"
+          run(TOKEN, "old", "echo kept > /workspace/note", domains=["inscope.test"])
+          # As the runner of v0.7.2 left it: no gateway options, and both containers there.
+          machine.succeed(
+              "docker rm -f artex-worker-old artex-egress-old",
+              "docker network rm artex-task-old",
+              f"docker network create --internal {label} artex-task-old",
+              f"docker run -d --name artex-worker-old {label} --label artex.component=worker --network artex-task-old {PANEL_IMAGE}",
+              f"docker run -d --name artex-egress-old {label} --label artex.component=egress-proxy --network artex-task-old {PANEL_IMAGE}",
+          )
+          other = machine.succeed("docker network inspect -f '{{.Id}}' artex-task-scoped")
+          machine.succeed("systemctl restart artex-runner")
+          machine.succeed("journalctl -u artex-runner -o cat | grep -F 'artex-task-old is from ARTEX before v0.7.3'")
+          results = run(TOKEN, "old", 'echo "NOTE=$(cat note)"; echo "IN=$(curl -sS --max-time 8 http://inscope.test/)"', domains=["inscope.test"])
+          assert results == {"NOTE": "kept", "IN": f"ok {SITE['inscope']}"}, results
+          host_on_bridge("old")
+          # An isolated network stays.
+          assert machine.succeed("docker network inspect -f '{{.Id}}' artex-task-scoped") == other
+
       # Through docker-proxy, as a reverse proxy on the host would reach the panel's 8787.
       with subtest("a client of the host's 127.0.0.1 reaches the panel from 172.31.250.1, the address for ARTEX_TRUSTED_PROXIES"):
           machine.succeed("curl -fsS http://127.0.0.1:8788/peer")
