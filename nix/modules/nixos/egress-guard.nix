@@ -117,11 +117,12 @@ let
   idleState = if failsClosed then "closed" else "open";
   initialGate = gateRules idleState;
 
-  allowedRules = ''
+  modeRules = mode: ''
     ct state established,related return
     ip daddr @allow return
     ip daddr @scope return
     ip daddr @scope-runtime return
+    ${logRule mode}
   '';
 
   logRule =
@@ -229,15 +230,13 @@ let
     }
 
     chain mode-enforce {
-      ${allowedRules}
-      ${logRule "enforce"}
+      ${modeRules "enforce"}
       meta l4proto tcp reject with tcp reset
       reject
     }
 
     chain mode-monitor {
-      ${allowedRules}
-      ${logRule "monitor"}
+      ${modeRules "monitor"}
     }
 
     # Replies, not established: connections the network opened in monitor stop at enforce,
