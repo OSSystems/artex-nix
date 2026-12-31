@@ -1,4 +1,4 @@
-# bbot as BaaRai/ARTEX v0.7.2 runs it, in a VM: offline, no sudo, a fresh home
+# bbot as BaaRai/ARTEX v0.7.3 runs it, in a VM: offline, no sudo, a fresh home
 # and only coreutils on PATH, so everything else must come from the bbot package.
 { pkgs, perSystem, ... }:
 let
@@ -401,7 +401,7 @@ let
       - ${nixdeps}
   '';
 
-  # Upstream's image test (Dockerfile, v0.7.2), less gowitness and retirejs,
+  # Upstream's image test (Dockerfile, v0.7.3), less gowitness and retirejs,
   # which need Chromium and network access.
   upstreamModules = [
     "lightfuzz"

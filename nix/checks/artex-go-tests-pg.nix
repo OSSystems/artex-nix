@@ -2,7 +2,7 @@
 { pkgs, perSystem, ... }:
 let
   inherit (perSystem.self) artex;
-  # Upstream CI's postgres service (.github/workflows/ci.yml, v0.7.2).
+  # Upstream CI's postgres service (.github/workflows/ci.yml, v0.7.3).
   pg = {
     user = "artex";
     password = "testpass";
@@ -40,6 +40,11 @@ artex.overrideAttrs (old: {
   postgresqlExtraSettings = ''
     hba_file = '${hba}'
     port = ${toString pg.port}
+    # The database is thrown away: without this, the tests that replay every migration take
+    # the db package past go test's 10 minutes.
+    fsync = off
+    synchronous_commit = off
+    full_page_writes = off
   '';
   # An attribute, not in a phase: phases are environment variables too, and
   # TestSealedEnvironmentHandoff fails on "ARTEX_PG_DSN=" in any of them.

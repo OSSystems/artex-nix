@@ -139,7 +139,7 @@ pkgs.testers.runNixOSTest {
         network.bridgeName = "br-sandbox";
         worker.extraPackages = with pkgs; [
           hello
-          wget
+          w3m
         ];
       };
       systemd.tmpfiles.rules = [
@@ -188,6 +188,7 @@ pkgs.testers.runNixOSTest {
     ''
       import base64
       import hashlib
+      import ipaddress
       import json
 
       SITE = json.loads('${builtins.toJSON site}')
@@ -259,11 +260,25 @@ pkgs.testers.runNixOSTest {
           ).split()
 
 
-      def task_network(task):
-          """The subnet and the gateway of the task's network."""
-          return machine.succeed(
-              f"docker network inspect -f '{{{{range .IPAM.Config}}}}{{{{.Subnet}}}} {{{{.Gateway}}}}{{{{end}}}}' artex-task-{task}"
-          ).split()
+      def host_on_bridge(task):
+          """An address of the task's subnet that this host has on the task's bridge.
+
+          The runner asks Docker for isolated bridges, on which the host has none. The rule must
+          hold without that too, so the test gives the host one."""
+          name = f"artex-task-{task}"
+          subnet, bridge, options = machine.succeed(
+              f"docker network inspect -f '{{{{range .IPAM.Config}}}}{{{{.Subnet}}}}{{{{end}}}} br-{{{{slice .Id 0 12}}}} {{{{json .Options}}}}' {name}"
+          ).split(maxsplit=2)
+          assert json.loads(options)["com.docker.network.bridge.gateway_mode_ipv4"] == "isolated", options
+          net = ipaddress.ip_network(subnet)
+          address = str(net.broadcast_address - 1)
+          have = machine.succeed(f"ip -4 -o addr show dev {bridge}")
+          if address not in have:
+              assert have == "", f"the host has an address on {bridge}: {have}"
+              machine.succeed(f"ip addr add {address}/{net.prefixlen} dev {bridge}")
+          # sshd answers there, to this host.
+          machine.succeed(f"timeout 5 bash -c 'exec 3<> /dev/tcp/{address}/22 && head -c 7 <&3' | grep -x SSH-2.0")
+          return subnet, address
 
 
       def no_ssh(results):
@@ -303,6 +318,7 @@ pkgs.testers.runNixOSTest {
               machine.succeed(f"docker exec artex curl -fsS -H 'Authorization: Bearer {TOKEN}' http://artex-runner:8789/v1/health")
           )
           assert health["ok"] and health["docker"], health
+          assert health["landlock_mode"] == "enforce" and health["landlock_abi"] > 0, health
 
       with subtest("a task runs a command in a worker, as the executor, on a read-only root, with the extra packages"):
           results = run(
@@ -316,6 +332,36 @@ pkgs.testers.runNixOSTest {
           image = machine.succeed("docker inspect --format '{{.Config.Image}}' artex-worker-scoped").strip()
           assert image == WORKER_IMAGE, f"the worker runs {image}"
 
+      with subtest("Landlock confines the command, and leaves it the image's programs"):
+          results = run(
+              TOKEN,
+              "scoped",
+              """
+              ls / > /dev/null 2>&1; echo "ROOT_LIST=$?"
+              ls /nix/store > /dev/null; echo "STORE_LIST=$?"
+              python3 -c 'import frida, requests; print("PYTHON=" + requests.__name__)'
+              frida-ps --version > /dev/null; echo "FRIDA=$?"
+              adb version | grep -q '^Android Debug Bridge'; echo "ADB=$?"
+              artex-android-surface --help > /dev/null 2>&1; echo "SURFACE=$?"
+              """,
+              domains=["inscope.test"],
+          )
+          # The policy has no rule for /, which anyone may list without it.
+          assert results["ROOT_LIST"] != "0", f"no Landlock policy applies: {results}"
+          assert results["STORE_LIST"] == results["FRIDA"] == results["ADB"] == "0", results
+          assert results["PYTHON"] == "requests" and results["SURFACE"] not in ("126", "127"), results
+
+      with subtest("the worker has the panel's skills, as edited on this host, and cannot change them"):
+          skill = machine.succeed("ls /var/lib/artex/skills").split()[0]
+          machine.succeed(f"echo edited-here >> /var/lib/artex/skills/{skill}/SKILL.md")
+          results = run(
+              TOKEN,
+              "scoped",
+              f'echo "SKILL=$(tail -n 1 /app/skills/{skill}/SKILL.md)"; touch /app/skills/x 2> /dev/null && echo SKILLS=rw || echo SKILLS=ro',
+              domains=["inscope.test"],
+          )
+          assert results == {"SKILL": "edited-here", "SKILLS": "ro"}, results
+
       with subtest("the in-scope site answers through the egress proxy, and the out-of-scope one is refused"):
           results = run(
               TOKEN,
@@ -323,7 +369,7 @@ pkgs.testers.runNixOSTest {
               """
               echo "IN=$(curl -sS --max-time 8 http://inscope.test/)"
               echo "SOCKS_IN=$(curl -sS --max-time 8 --proxy "$ALL_PROXY" http://inscope.test/)"
-              echo "WGET_IN=$(wget -q -T 8 -O - http://inscope.test/)"
+              echo "EXTRA_IN=$(w3m -dump_source http://inscope.test/)"
               probe OUT http://outscope.test/
               probe OUT_IP http://203.0.113.20/
               probe SOCKS_OUT --proxy "$ALL_PROXY" http://outscope.test/
@@ -333,7 +379,7 @@ pkgs.testers.runNixOSTest {
           assert results["IN"] == f"ok {SITE['inscope']}", results
           assert results["SOCKS_IN"] == f"ok {SITE['inscope']}", results
           # worker.extraPackages' example: a program the worker lacks, through the proxy.
-          assert results["WGET_IN"] == f"ok {SITE['inscope']}", results
+          assert results["EXTRA_IN"] == f"ok {SITE['inscope']}", results
           refused(results, "OUT")
           refused(results, "OUT_IP")
           assert results["SOCKS_OUT"].split()[0] == "000" and results["SOCKS_OUT"].split()[1] != "0", results
@@ -406,16 +452,15 @@ pkgs.testers.runNixOSTest {
                   refused(results, "PANEL_HTTP")
 
       with subtest("the worker reaches nothing on the host, sshd included"):
-          _, gateway = task_network("scoped")
-          # sshd answers there, and from the stack's networks and docker0, which the rule leaves alone.
-          machine.succeed(f"timeout 5 bash -c 'exec 3<> /dev/tcp/{gateway}/22 && head -c 7 <&3' | grep -x SSH-2.0")
-          for network, address in [("egress-net", "172.31.252.1"), ("bridge", "172.17.0.1")]:
-              out = machine.succeed(f"docker run --rm --pull=never --network {network} --entrypoint socat {PANEL_IMAGE} -u -T 5 TCP:{address}:22 STDOUT")
-              assert out.startswith("SSH-2.0"), f"from {network}, sshd on {address} sent {out!r}"
+          _, address = host_on_bridge("scoped")
+          # sshd answers from the stack's networks and docker0 too, which the rule leaves alone.
+          for network, gateway in [("egress-net", "172.31.252.1"), ("bridge", "172.17.0.1")]:
+              out = machine.succeed(f"docker run --rm --pull=never --network {network} --entrypoint socat {PANEL_IMAGE} -u -T 5 TCP:{gateway}:22 STDOUT")
+              assert out.startswith("SSH-2.0"), f"from {network}, sshd on {gateway} sent {out!r}"
           results = run(
               TOKEN,
               "scoped",
-              f"banner SSH {gateway} 22; echo \"IPV6=$(cat /proc/net/if_inet6 2> /dev/null | grep -cv ' lo$')\"",
+              f"banner SSH {address} 22; echo \"IPV6=$(cat /proc/net/if_inet6 2> /dev/null | grep -cv ' lo$')\"",
               domains=["inscope.test"],
           )
           no_ssh(results)
@@ -438,7 +483,7 @@ pkgs.testers.runNixOSTest {
           assert run(TOKEN, "scoped", "echo DONE=1", domains=["inscope.test"]) == {"DONE": "1"}
 
       with subtest("a switch that changes the pools succeeds, and the task networks of the earlier ones stay off the host"):
-          subnet, gateway = task_network("scoped")
+          subnet, _ = host_on_bridge("scoped")
           rc, out = machine.execute(f"{SWITCH_POOLS} 2>&1")
           print(out)
           assert rc == 0, f"the switch exited {rc}"
@@ -448,7 +493,8 @@ pkgs.testers.runNixOSTest {
           machine.succeed(f"nft get element inet artex-tasks pools '{{ {subnet} }}'")
           # Once Docker is back, the rule holds the pools and the task networks, no more.
           machine.fail("nft get element inet artex-tasks pools '{ 172.27.255.0/24 }'")
-          no_ssh(run(TOKEN, "scoped", f"banner SSH {gateway} 22", domains=["inscope.test"]))
+          _, address = host_on_bridge("scoped")
+          no_ssh(run(TOKEN, "scoped", f"banner SSH {address} 22", domains=["inscope.test"]))
 
       with subtest("with Docker stopped, a reload of the rule keeps its set and succeeds, and a start fails"):
           rule = machine.succeed("nft list set inet artex-tasks pools")
@@ -532,11 +578,11 @@ pkgs.testers.runNixOSTest {
 
       # A reboot comes back to the first pools: the tasks since the switch have networks of earlier ones.
       with subtest("after a reboot, the runner's binds are data's again, and the task networks of earlier pools stay off the host"):
-          subnet, gateway = task_network("fresh")
+          subnet, address = host_on_bridge("fresh")
           assert subnet.startswith("10.210."), subnet
           bound()
           machine.succeed(f"nft get element inet artex-tasks pools '{{ {subnet} }}'")
-          no_ssh(run(TOKEN, "fresh", f"banner SSH {gateway} 22"))
+          no_ssh(run(TOKEN, "fresh", f"banner SSH {address} 22"))
           run(TOKEN, "rebooted", "echo DONE=1")
           machine.succeed("test -d /var/lib/artex/data/tasks/rebooted")
     '';

@@ -5,16 +5,16 @@
 let
   inherit (pkgs) lib;
 in
-# The Go minor upstream builds with (Dockerfiles, go.mod, v0.7.2).
+# The Go minor upstream builds with (Dockerfiles, go.mod, v0.7.3).
 pkgs.buildGo126Module (finalAttrs: {
   pname = "artex";
-  version = "0.7.2";
+  version = "0.7.3";
 
   src = pkgs.fetchFromGitHub {
     owner = "BaaRai";
     repo = "ARTEX";
     tag = "v${finalAttrs.version}";
-    hash = "sha256-RLpOy1Z9/ejSPy5ROlAT0SXIvFfdJScyqnGP74+lmP4=";
+    hash = "sha256-Og5TnkKm7f1XY3z14ndJrJ8G9Vyy+/A+1IU4AnrnYd8=";
     # postCheckout makes this a git checkout, like upstream's image builds: it
     # keeps the export-ignore paths the release tarball drops.
     postCheckout = ''
@@ -22,11 +22,11 @@ pkgs.buildGo126Module (finalAttrs: {
     '';
   };
 
-  vendorHash = "sha256-ZZbeLlg7JoubRU1avjnimIboANzNy0g8nJAsFmdUJvY=";
+  vendorHash = "sha256-PpArzgUlGVNy5oaBNCXgtifrLkv630zAHIGXwFsrnxM=";
 
   subPackages = [ "cmd/..." ];
 
-  # build.sh's flags (v0.7.2).
+  # build.sh's flags (v0.7.3).
   env.CGO_ENABLED = 0;
   tags = [ "embedui" ];
   ldflags = [
@@ -53,18 +53,25 @@ pkgs.buildGo126Module (finalAttrs: {
   # TestSandboxShellRealTmuxIntegration fails without a UTF-8 locale.
   LANG = "C.UTF-8";
   skippedTests = [
-    # Their stub, in cmd/artex/egress_guard_export_test.go, needs /usr/bin/env.
-    # Temporary: until the stub drops /usr/bin/env (not reported upstream yet).
-    "TestExportEgressGuardScopeToLists"
-    "TestExportScopeScriptAllowEmpty"
-    "TestExportScopeScriptLeavesListsOnFailure"
-    "TestExportScopeScriptReplacesLists"
+    # They run bash under the worker's Landlock policy, which does not cover /nix/store. The
+    # artex-sandbox check runs commands under that policy, in the worker image.
+    "TestExecModeAppliesWorkerPolicy"
+    "TestExecModePolicyIsInheritedByDetachedChild"
+    "TestExecModeRequiredEnforces"
+    # It sets a directory's setgid bit, which Nix's build sandbox refuses.
+    "TestShareWithExecGroupSkipsSocketsAndFIFOs"
   ];
   checkPhase = ''
     runHook preCheck
     # As buildGoModule's own checkPhase does.
     export GOFLAGS=''${GOFLAGS//-trimpath/}
-    go test -tags=${lib.concatStringsSep "," finalAttrs.tags} -vet=off \
+    # Temporary: until this test's stub drops /usr/bin/env (not reported upstream yet).
+    substituteInPlace cmd/artex/egress_guard_export_test.go \
+      --replace-fail '#!/usr/bin/env bash' "#!$(type -P bash)"
+    # The wrapper's tests look for bash in Debian's directories only.
+    substituteInPlace cmd/artex-exec-wrap/main_linux_test.go \
+      --replace-fail '"PATH=/usr/local/sbin:' "\"PATH=$PATH:/usr/local/sbin:"
+    go test -tags=${lib.concatStringsSep "," finalAttrs.tags} -vet=off -timeout=30m \
       -p "''${goTestJobs:-$NIX_BUILD_CORES}" \
       -skip=${lib.escapeShellArg "^(${lib.concatStringsSep "|" finalAttrs.skippedTests})$"} ./...
     runHook postCheck
@@ -96,7 +103,7 @@ pkgs.buildGo126Module (finalAttrs: {
     webui = pkgs.callPackage ./webui.nix {
       inherit (finalAttrs) version src;
     };
-    # Upstream's PostgreSQL (docker-compose.yml and CI, v0.7.2).
+    # Upstream's PostgreSQL (docker-compose.yml and CI, v0.7.3).
     postgresql = pkgs.postgresql_16;
   };
 

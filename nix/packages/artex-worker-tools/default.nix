@@ -1,4 +1,4 @@
-# Tools of the upstream worker image (BaaRai/ARTEX v0.7.2, Dockerfile.worker),
+# Tools of the upstream worker image (BaaRai/ARTEX v0.7.3, Dockerfile.worker),
 # at nixpkgs versions. No nmap: upstream shadows it with the artex-nmap shim.
 {
   pkgs,
@@ -10,6 +10,14 @@ let
   inherit (pkgs) lib;
 
   debian = flake.lib.debianSubsets pkgs;
+
+  python = pkgs.python3.withPackages (
+    ps: with ps; [
+      frida-python
+      (toPythonModule pkgs.frida-tools)
+      requests
+    ]
+  );
 
   packages = map lib.getBin (
     with pkgs;
@@ -28,8 +36,9 @@ let
       perl
       debian.iputils-ping
       procps
-      python3
+      python
       tmux
+      wget
     ]
   );
 in
@@ -37,4 +46,6 @@ flake.lib.toolset pkgs {
   name = pname;
   description = "Tools of the upstream ARTEX worker image, from nixpkgs";
   inherit packages;
+  # For the worker image, which prebuilds its modules' bytecode.
+  passthru = { inherit python; };
 }
