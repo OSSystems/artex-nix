@@ -38,6 +38,8 @@ let
   # The clouds' metadata service, and a client in CGNAT, as Tailscale's are: both in the never set.
   metadata = "169.254.169.254";
   cgnat = "100.64.1.1";
+  # In 198.18.0.0/15, for benchmarks: not public, and not filtered by dnsmasq.
+  benchmark = "198.18.0.1";
 
   # An address of the hosts' LAN that no host has.
   forged = "192.168.1.99";
@@ -444,6 +446,7 @@ assert lib.assertMsg (
             ++ [
               metadata
               cgnat
+              benchmark
             ]
           );
       # Replies to the containers' IPv6 addresses, in case Docker does not NAT them.
@@ -476,6 +479,7 @@ assert lib.assertMsg (
             "/runtime.test/${site.runtime}"
             "/blocked.test/${site.blocked}"
             "/metadata.test/${metadata}"
+            "/benchmark.allowed.test/${benchmark}"
             "/rebind.example/${site.rebind}"
           ];
           # Cacheable far longer than the guard keeps an address.
@@ -545,6 +549,7 @@ assert lib.assertMsg (
           [
             metadata
             cgnat
+            benchmark
           ];
 
       # Lowered, so that a burst of queries goes over journald's per-unit limit.
@@ -591,6 +596,7 @@ assert lib.assertMsg (
       FORGED = "${forged}"
       METADATA = "${metadata}"
       CGNAT = "${cgnat}"
+      BENCHMARK = "${benchmark}"
       SITE = json.loads('${builtins.toJSON site}')
       HOST_PORT = ${toString hostPort}
       HOLD_PORT = ${toString holdPort}
@@ -832,6 +838,13 @@ assert lib.assertMsg (
           refused("metadata.test")
           assert METADATA in allow_set(), "metadata.test's address did not enter the allow set"
           logged("never", METADATA)
+
+      with subtest("a name does not open an address that is neither public nor private, and a scope CIDR does"):
+          refused("benchmark.allowed.test")
+          assert BENCHMARK in allow_set(), "benchmark.allowed.test's address did not enter the allow set"
+          guard.succeed(f"nft add element inet artex-egress scope-runtime '{{ {BENCHMARK} }}'")
+          reaches(BENCHMARK, BENCHMARK)
+          guard.succeed(f"nft delete element inet artex-egress scope-runtime '{{ {BENCHMARK} }}'")
 
       with subtest("a client in CGNAT reaches a port the network publishes, and a request from the metadata service's address gets no reply"):
           guard.succeed(
