@@ -1,4 +1,4 @@
-# The runner image of upstream's Dockerfile.runner (BaaRai/ARTEX v0.7.2): the one container
+# The runner image of upstream's Dockerfile.runner (BaaRai/ARTEX v0.7.3): the one container
 # with the engine socket. curl and /bin/sh are for its compose healthcheck.
 {
   pkgs,
@@ -25,6 +25,10 @@ flake.lib.image pkgs {
   config = {
     Entrypoint = [ "/usr/local/bin/artex-runner" ];
     ExposedPorts."8789/tcp" = { };
+    Labels = {
+      "org.opencontainers.image.title" = "ARTEX runner";
+      "org.opencontainers.image.version" = artex.version;
+    };
   };
   meta.description = "ARTEX sandbox runner image";
 }

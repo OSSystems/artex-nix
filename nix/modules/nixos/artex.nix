@@ -1,4 +1,4 @@
-# The stack of upstream's docker-compose.yml (BaaRai/ARTEX v0.7.2) on one NixOS host, from the
+# The stack of upstream's docker-compose.yml (BaaRai/ARTEX v0.7.3) on one NixOS host, from the
 # images this flake builds, with PostgreSQL on the host.
 { flake, ... }:
 {
@@ -104,7 +104,7 @@ let
         "True"
       ];
 
-  # cmd/artex-runner/main.go (v0.7.2), parseDNSList: comma or space separated.
+  # cmd/artex-runner/main.go (v0.7.3), parseDNSList: comma or space separated.
   taskDnsInPools =
     lib.filter (address: isIpv4 address && lib.any (pool: overlaps pool "${address}/32") pools)
       (
@@ -171,7 +171,7 @@ let
     settings: managed: secretNames:
     lib.intersectLists (lib.attrNames settings) (lib.attrNames managed ++ secretNames);
 
-  # docker-compose.yml (v0.7.2): each root "MUST also be identity-mounted" into the runner, read-only.
+  # docker-compose.yml (v0.7.3): each root "MUST also be identity-mounted" into the runner, read-only.
   extraBindRoots = lib.filter (root: root != "") (
     map lib.trim (
       lib.splitString "," (toString (cfg.runner.settings.ARTEX_WORKER_EXTRA_BIND_ROOTS or ""))
@@ -318,7 +318,7 @@ let
   '';
 
   # The rule set, and the subnets of the runner's task networks, by the labels of
-  # sandbox/types.go (v0.7.2): each stays until its task is deleted, in the pools it came from.
+  # sandbox/types.go (v0.7.3): each stays until its task is deleted, in the pools it came from.
   loadTasksFirewall = pkgs.writeShellApplication {
     name = "artex-tasks-firewall";
     runtimeInputs = with pkgs; [
@@ -407,7 +407,7 @@ let
         ''}
 
         # Each of the panel image's skills follows the image until it is edited or deleted here.
-        # The worker image has its own.
+        # The workers get these too, in place of their image's.
         ${lib.getExe skillsSync} ${skills} ${stateDir}/skills ${stateDir}/skills-upstream
 
         # network NAME INTERNAL SUBNET GATEWAY [BRIDGE]: created, or recreated when it differs.
@@ -539,6 +539,8 @@ let
     "--volume=/run/docker.sock:/var/run/docker.sock"
     "--volume=${runnerDir}/tasks:/app/data/tasks"
     "--volume=${runnerDir}/egress-audit:/app/data/egress-audit"
+    # The runner passes this mount on to every worker.
+    "--volume=${stateDir}/skills:/app/skills:ro"
   ]
   ++ map (root: "--volume=${root}:${root}:ro") extraBindRoots
   ++ [
@@ -656,7 +658,8 @@ in
         Environment of the panel, without secrets: they would enter the Nix
         store. See upstream's `.env.example`. `null` unsets a variable. The
         defaults are compose's, `ARTEX_SANDBOX = "required"` and
-        `ARTEX_STATEFUL_GUARD = "on"`, and `ARTEX_UPDATE_CHECK = "0"`, as
+        `ARTEX_STATEFUL_GUARD`, `ARTEX_PUCT_SCHEDULER` and
+        `ARTEX_EXPGRAPH = "on"`, and `ARTEX_UPDATE_CHECK = "0"`, as
         updates come through this flake. The module sets the database, the
         runner's address and token, and `ARTEX_JWT_KEY_DIR` itself. A
         reverse proxy on this host reaches the panel through Docker, from
@@ -790,7 +793,7 @@ in
     worker.extraPackages = lib.mkOption {
       type = lib.types.listOf lib.types.package;
       default = [ ];
-      example = lib.literalExpression "with pkgs; [ wget ]";
+      example = lib.literalExpression "with pkgs; [ w3m ]";
       description = ''
         Programs added to the worker image, in its /usr/bin. The programs of
         /usr/local/bin come first: its nmap is upstream's artex-nmap. A task
@@ -808,8 +811,10 @@ in
       };
       description = ''
         Environment of the runner. `null` unsets a variable. The defaults are
-        compose's, `ARTEX_TASK_NET_PREFIX = "artex-task-"` and
-        `ARTEX_CAPTURE_UPSTREAM = "artex:8788"`. Each root in
+        compose's, `ARTEX_TASK_NET_PREFIX = "artex-task-"`,
+        `ARTEX_CAPTURE_UPSTREAM = "artex:8788"`,
+        `ARTEX_LANDLOCK = "enforce"` and
+        `ARTEX_DOCKER_MEMORY_OBSERVE = "false"`. Each root in
         `ARTEX_WORKER_EXTRA_BIND_ROOTS` is mounted read-only into the runner,
         as upstream requires. The module sets the images, paths and networks
         itself.
@@ -898,11 +903,15 @@ in
     services.artex.settings = lib.mapAttrs (_: lib.mkDefault) {
       ARTEX_SANDBOX = "required";
       ARTEX_STATEFUL_GUARD = "on";
+      ARTEX_PUCT_SCHEDULER = "on";
+      ARTEX_EXPGRAPH = "on";
       ARTEX_UPDATE_CHECK = "0";
     };
     services.artex.runner.settings = lib.mapAttrs (_: lib.mkDefault) {
       ARTEX_TASK_NET_PREFIX = "artex-task-";
       ARTEX_CAPTURE_UPSTREAM = "${panel}:8788";
+      ARTEX_LANDLOCK = "enforce";
+      ARTEX_DOCKER_MEMORY_OBSERVE = "false";
     };
 
     virtualisation.docker.enable = true;
@@ -934,6 +943,24 @@ in
       };
     };
 
+    # The task networks are isolated bridges: this host has no address on them, so no route
+    # back to their addresses, and its reverse-path filter, which also sees bridged packets,
+    # would drop those between a worker and its egress proxy.
+    networking.firewall = lib.mkIf (config.networking.firewall.checkReversePath != false) (
+      if config.networking.nftables.enable then
+        {
+          extraReversePathFilterRules = ''
+            iifname "br-*" ip saddr { ${lib.concatStringsSep ", " pools} } accept comment "ARTEX task networks"
+          '';
+        }
+      else
+        {
+          extraCommands = lib.concatMapStrings (pool: ''
+            iptables -w -t mangle -I nixos-fw-rpfilter -i br-+ -s ${pool} -j RETURN
+          '') pools;
+        }
+    );
+
     # dhcpcd would configure each container's veth.
     networking.dhcpcd.denyInterfaces = [ "veth*" ];
 
@@ -946,7 +973,7 @@ in
           ensureDBOwnership = true;
         }
       ];
-      # db/db.go (v0.7.2), ensureDatabase: the panel connects to postgres to create artex.
+      # db/db.go (v0.7.3), ensureDatabase: the panel connects to postgres to create artex.
       authentication = "local artex,postgres artex scram-sha-256";
     };
 
@@ -1010,7 +1037,7 @@ in
       };
     };
 
-    # sandbox/docker.go (v0.7.2) never pulls, and a prune with --all removes the task images
+    # sandbox/docker.go (v0.7.3) never pulls, and a prune with --all removes the task images
     # while no task runs.
     systemd.services.artex-images = {
       description = "ARTEX images, loaded again after Docker's prune";

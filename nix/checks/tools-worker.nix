@@ -1,5 +1,5 @@
 # artex-worker-tools, offline, against the upstream worker image (BaaRai/ARTEX
-# v0.7.2, Dockerfile.worker).
+# v0.7.3, Dockerfile.worker).
 {
   pkgs,
   perSystem,
@@ -83,6 +83,23 @@ flake.lib.toolsCheck pkgs {
       cmd = "tmux -V";
       expect = "tmux ${tmux.version}";
     }
+    {
+      cmd = "wget --version";
+      expect = "GNU Wget ${wget.version}";
+    }
+    {
+      cmd = "frida --version";
+      expect = python3.pkgs.frida-python.version;
+    }
+    {
+      cmd = "frida-ps --version";
+      expect = python3.pkgs.frida-python.version;
+    }
+    # As Dockerfile.worker checks its own.
+    {
+      cmd = "python3 -c 'import frida, frida_tools, requests; print(frida.__version__)'";
+      expect = python3.pkgs.frida-python.version;
+    }
     { cmd = "test -s ${tools}/etc/ssl/certs/ca-bundle.crt"; }
   ];
 
@@ -107,11 +124,20 @@ flake.lib.toolsCheck pkgs {
     "telnetlib"
   ];
 
-  # What Dockerfile.worker (v0.7.2) pins.
+  # What Dockerfile.worker (v0.7.3) pins, but for adb: platform-tools 37.0.3, and nixpkgs has
+  # android-tools 37.0.1.
   pins = with pkgs; [
     {
       pkg = ffuf;
       pin = "2.3.0";
+    }
+    {
+      pkg = python3.pkgs.frida-python;
+      pin = "17.23.2";
+    }
+    {
+      pkg = frida-tools;
+      pin = "14.11.0";
     }
   ];
 

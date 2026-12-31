@@ -146,6 +146,26 @@ let
       modules = [ { services.artex.dockerAddressPools = [ pool ]; } ];
       eval = config: config.virtualisation.docker.daemon.settings.default-address-pools == [ pool ];
     };
+    "dockerAddressPools, past iptables' reverse-path filter" = {
+      modules = [ { services.artex.dockerAddressPools = [ pool ]; } ];
+      eval =
+        config:
+        lib.hasInfix "nixos-fw-rpfilter -i br-+ -s 10.200.0.0/16 -j RETURN" config.networking.firewall.extraCommands;
+    };
+    "dockerAddressPools, past nftables' reverse-path filter" = {
+      modules = [
+        {
+          services.artex.dockerAddressPools = [ pool ];
+          networking.nftables = {
+            enable = true;
+            flushRuleset = false;
+          };
+        }
+      ];
+      eval =
+        config:
+        lib.hasInfix ''iifname "br-*" ip saddr { 10.200.0.0/16 } accept'' config.networking.firewall.extraReversePathFilterRules;
+    };
     "worker.extraPackages" = {
       modules = [
         (
@@ -690,6 +710,9 @@ let
       artex-egress-proxy=Dockerfile.egress-proxy > $out/images.json
   '';
 
+  # The commit is known only once the source is fetched: the label would need IFD.
+  revisionLabel = "Labels org.opencontainers.image.revision";
+
   # Where each image differs from upstream's: the test fails on any other difference.
   differences = {
     artex = [
@@ -700,12 +723,11 @@ let
       "Env GPG_KEY"
       "Env PYTHON_VERSION"
       "Env PYTHON_SHA256"
-      # The commit is known only once the source is fetched: the label would need IFD.
-      "Labels org.opencontainers.image.revision"
+      revisionLabel
     ];
-    artex-runner = [ ];
-    artex-worker = [ ];
-    artex-egress-proxy = [ ];
+    artex-runner = [ revisionLabel ];
+    artex-worker = [ revisionLabel ];
+    artex-egress-proxy = [ revisionLabel ];
   };
 
   test = pkgs.testers.runNixOSTest {
@@ -884,19 +906,23 @@ let
                 assert network["IPAM"]["Config"][0]["Subnet"] == subnet, network["IPAM"]
             machine.succeed("ip -4 addr show docker0 | grep -F 172.17.0.1/16 > /dev/null")
             # The panel has data as one mount, with egress-audit read-only; the runner, binds of
-            # data's tasks and egress-audit that the panel cannot reach.
+            # data's tasks and egress-audit that the panel cannot reach. Both have the skills, which
+            # the runner passes on to the workers, and only the panel has the keys.
             mounts = {
-                name: {m["Destination"]: (m["Source"], m["RW"]) for m in container["Mounts"] if m["Destination"].startswith("/app/data")}
+                name: {m["Destination"]: (m["Source"], m["RW"]) for m in container["Mounts"] if m["Destination"].startswith("/app/")}
                 for name, container in [("panel", panel), ("runner", runner)]
             }
             assert mounts == {
                 "panel": {
                     "/app/data": ("/var/lib/artex/data", True),
                     "/app/data/egress-audit": ("/var/lib/artex/data/egress-audit", False),
+                    "/app/keys": ("/var/lib/artex/keys", True),
+                    "/app/skills": ("/var/lib/artex/skills", True),
                 },
                 "runner": {
                     "/app/data/tasks": ("/var/lib/artex/runner/tasks", True),
                     "/app/data/egress-audit": ("/var/lib/artex/runner/egress-audit", True),
+                    "/app/skills": ("/var/lib/artex/skills", False),
                 },
             }, mounts
             for name in ["tasks", "egress-audit"]:

@@ -1,4 +1,4 @@
-# The per-task egress proxy image of upstream's Dockerfile.egress-proxy (BaaRai/ARTEX v0.7.2).
+# The per-task egress proxy image of upstream's Dockerfile.egress-proxy (BaaRai/ARTEX v0.7.3).
 # The runner starts one per task.
 {
   pkgs,
@@ -29,6 +29,10 @@ flake.lib.image pkgs {
     ExposedPorts = {
       "3128/tcp" = { };
       "1080/tcp" = { };
+    };
+    Labels = {
+      "org.opencontainers.image.title" = "ARTEX egress proxy";
+      "org.opencontainers.image.version" = artex.version;
     };
   };
   meta.description = "ARTEX per-task egress proxy image";

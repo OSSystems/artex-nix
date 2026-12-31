@@ -1,4 +1,4 @@
-# Tools of the upstream panel image (BaaRai/ARTEX v0.7.2, Dockerfile: tools
+# Tools of the upstream panel image (BaaRai/ARTEX v0.7.3, Dockerfile: tools
 # stage, runtime apt and pip, bbot), at nixpkgs versions.
 {
   pkgs,
@@ -102,7 +102,7 @@ flake.lib.toolset pkgs {
   inherit packages;
 
   passthru = {
-    # For worker.extraPackages: the worker's own python3 has no packages.
+    # For worker.extraPackages: the worker's own python3 has only requests and frida.
     inherit python;
     # For NUCLEI_TEMPLATES_DIR, with DISABLE_NUCLEI_TEMPLATES_PUBLIC_DOWNLOAD=true, as upstream
     # sets them. The package's path, not the env's: nuclei finds no templates through a symlink.

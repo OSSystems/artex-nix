@@ -2,12 +2,12 @@
 # PLAYWRIGHT*_VERSION ARGs of an ARTEX tag's Dockerfile, then regenerates
 # browsers.json from their playwright-core copies.
 
-usage="usage: playwright-browsers-update <ARTEX release tag, such as v0.7.2>"
+usage="usage: playwright-browsers-update <ARTEX release tag, such as v0.7.3>"
 if [[ ${1-} == -h || ${1-} == --help ]]; then
   echo "$usage"
   exit 0
 fi
-# MAJOR.MINOR.PATCH, as ARTEX's server/playwright_pins_test.go (v0.7.2) parses it.
+# MAJOR.MINOR.PATCH, as ARTEX's server/playwright_pins_test.go (v0.7.3) parses it.
 release='(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)'
 if [[ $# -ne 1 || ! $1 =~ ^v$release$ ]]; then
   echo "$usage" >&2
