@@ -802,11 +802,13 @@ assert lib.assertMsg (
               "docker run -d --name forger --cap-add NET_ADMIN --network guarded egress-probe:latest",
               f"docker exec forger ip addr add {FORGED}/32 dev eth0",
           )
-          guard.execute(f"docker exec forger curl -sS --max-time 3 --interface {FORGED} http://{SITE['outside']}/")
-          guard.wait_until_succeeds(
-              f"journalctl -k -o cat | grep -E '^ARTEX-EGRESS-enforce .* SRC={FORGED} DST={SITE['outside']} '",
-              timeout=30,
-          )
+          # To the scope too, which a source in the subnet reaches.
+          for address in [SITE["outside"], SITE["scope"]]:
+              guard.execute(f"docker exec forger curl -sS --max-time 3 --interface {FORGED} http://{address}/")
+              guard.wait_until_succeeds(
+                  f"journalctl -k -o cat | grep -E '^ARTEX-EGRESS-spoofed .* SRC={FORGED} DST={address} '",
+                  timeout=30,
+              )
           leaked = counted("forged")
           assert leaked == 0, f"{leaked} packets from {FORGED} reached the internet host"
           guard.succeed("docker rm -f forger")

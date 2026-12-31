@@ -106,6 +106,7 @@ let
       gate = verdicts.${state};
       gate6 = lib.optionalString blocks "drop";
       gate-host = lib.optionalString (blocks && cfg.filterHost) "jump host-filter";
+      gate-spoofed = lib.optionalString blocks "jump mode-spoofed";
       dns = lib.optionalString (state != "open") dnsRedirect;
     };
 
@@ -213,7 +214,14 @@ let
       rules "jump gate" network.ip.egress + rules "jump gate6" network.ip6.egress
     )}
   ''
-  + lib.optionalString cfg.filterHost (filterChain "input" (rules "jump gate-host" toHost));
+  + lib.optionalString cfg.filterHost (filterChain "input" (rules "jump gate-host" toHost))
+  # Before connection tracking, or a forged packet could pass for a reply.
+  + lib.optionalString (cfg.interface != null) ''
+    chain prerouting {
+      type filter hook prerouting priority raw; policy accept;
+      iifname "${cfg.interface}" meta nfproto ipv4 ip saddr != ${cfg.subnet} jump gate-spoofed
+    }
+  '';
 
   tableContentWith = scopeCidrs: ''
     ${lib.optionalString failsClosed ''comment "${closedTag}"''}
@@ -255,6 +263,15 @@ let
 
     chain gate-host {
       ${initialGate.gate-host}
+    }
+
+    chain gate-spoofed {
+      ${initialGate.gate-spoofed}
+    }
+
+    chain mode-spoofed {
+      ${logRule "spoofed"}
+      drop
     }
 
     chain mode-enforce {
@@ -857,8 +874,10 @@ in
         the same name here.
 
         With it, the rules cover all traffic that comes in through the
-        bridge: IPv6 link-local addresses and forged source addresses too,
-        and IPv6 even without {option}`services.artex.egressGuard.subnet6`.
+        bridge: IPv6 link-local addresses too, and IPv6 even without
+        {option}`services.artex.egressGuard.subnet6`.
+        In `enforce`, IPv4 packets from the bridge with a source address
+        outside the subnet are logged (`ARTEX-EGRESS-spoofed`) and dropped.
         When the guard starts, after Docker, and the gateway address is on
         an interface, that interface must have this name: otherwise the
         start fails in `enforce` and automatic mode, and egress stays
