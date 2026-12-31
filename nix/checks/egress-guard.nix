@@ -33,6 +33,10 @@ let
     outside = "192.168.1.40";
   };
 
+  # The clouds' metadata service, and a client in CGNAT, as Tailscale's are: both in the never set.
+  metadata = "169.254.169.254";
+  cgnat = "100.64.1.1";
+
   # An address of the hosts' LAN that no host has.
   forged = "192.168.1.99";
 
@@ -388,6 +392,18 @@ let
   # From the packaged source, so that a bump of ARTEX checks the lists again.
   guardSource = "${perSystem.self.artex.src}/egress-guard";
 
+  neverTest = pkgs.runCommand "egress-guard-never" { } ''
+    # The addresses of entrypoint.sh's loop over never_cidr. 100.100.100.200 is in 100.64.0.0/10.
+    sed -n '/for never_cidr in/,/do$/p' ${guardSource}/entrypoint.sh \
+      | grep -oE '[0-9]+(\.[0-9]+){3}/[0-9]+' | sed 's|/32$||' | grep -vxF 100.100.100.200 | sort > upstream
+    test -s upstream
+    grep -A3 'set never {' ${
+      pkgs.writeText "table" (evalWith [ ]).networking.nftables.tables.artex-egress.content
+    } | grep -oE '[0-9]+(\.[0-9]+){3}(/[0-9]+)?' | sort > module
+    diff -u upstream module
+    mkdir $out
+  '';
+
   baseDomainsTest = pkgs.runCommand "egress-guard-base-domains" { } ''
     # The subshell keeps the script's shell options and PATH from the build's shell.
     (source ${ctl} && read_list ${guardSource}/lists/base-domains.txt) | sort > upstream
@@ -410,15 +426,24 @@ assert lib.assertMsg (
 (pkgs.testers.runNixOSTest {
   name = "egress-guard";
 
-  passthru = { inherit ctlTests baseDomainsTest; };
+  passthru = { inherit ctlTests baseDomainsTest neverTest; };
 
   nodes.internet =
     { nodes, ... }:
     {
-      networking.interfaces.eth1.ipv4.addresses = map (address: {
-        inherit address;
-        prefixLength = 24;
-      }) (lib.attrValues site);
+      networking.interfaces.eth1.ipv4.addresses =
+        map
+          (address: {
+            inherit address;
+            prefixLength = 24;
+          })
+          (
+            lib.attrValues site
+            ++ [
+              metadata
+              cgnat
+            ]
+          );
       # Replies to the containers' IPv6 addresses, in case Docker does not NAT them.
       networking.interfaces.eth1.ipv6.routes =
         let
@@ -448,6 +473,7 @@ assert lib.assertMsg (
             "/api.allowed.test/${site.api}"
             "/runtime.test/${site.runtime}"
             "/blocked.test/${site.blocked}"
+            "/metadata.test/${metadata}"
           ];
           # Cacheable far longer than the guard keeps an address.
           host-record = "cached.test,${site.cached},3600";
@@ -489,6 +515,7 @@ assert lib.assertMsg (
         baseDomains = [
           "allowed.test"
           "cached.test"
+          "metadata.test"
         ];
         scopeCidrs = [ "${site.scope}/32" ];
         scopeListsDir = "/var/lib/egress-scope";
@@ -502,6 +529,17 @@ assert lib.assertMsg (
         holdPort
       ];
       boot.kernel.sysctl."net.ipv6.conf.all.forwarding" = true;
+      networking.interfaces.eth1.ipv4.routes =
+        map
+          (address: {
+            inherit address;
+            prefixLength = 32;
+            via = nodes.internet.networking.primaryIPAddress;
+          })
+          [
+            metadata
+            cgnat
+          ];
 
       # Lowered, so that a burst of queries goes over journald's per-unit limit.
       services.journald.settings.Journal = {
@@ -545,6 +583,8 @@ assert lib.assertMsg (
       INTERNET6 = "${nodes.internet.networking.primaryIPv6Address}"
       NOWHERE = "${nowhere}"
       FORGED = "${forged}"
+      METADATA = "${metadata}"
+      CGNAT = "${cgnat}"
       SITE = json.loads('${builtins.toJSON site}')
       HOST_PORT = ${toString hostPort}
       HOLD_PORT = ${toString holdPort}
@@ -770,6 +810,24 @@ assert lib.assertMsg (
           leaked = counted("forged")
           assert leaked == 0, f"{leaked} packets from {FORGED} reached the internet host"
           guard.succeed("docker rm -f forger")
+
+      with subtest("the metadata service is refused, though its name is allowed"):
+          refused("metadata.test")
+          assert METADATA in allow_set(), "metadata.test's address did not enter the allow set"
+          logged("never", METADATA)
+
+      with subtest("a client in CGNAT reaches a port the network publishes, and a request from the metadata service's address gets no reply"):
+          guard.succeed(
+              "docker run -d --name published -p 8083:8081 --network guarded egress-probe:latest"
+              " sh -c 'mkdir /www && echo published > /www/index.html && httpd -f -p 8081 -h /www'"
+          )
+          internet.wait_until_succeeds(f"curl -sS --max-time 5 --interface {CGNAT} http://{GUARD}:8083/ | grep -x published", timeout=30)
+          count("replies", f"ip saddr {GUARD} ip daddr {METADATA} tcp sport 8083")
+          internet.fail(f"curl -sS --max-time 3 --interface {METADATA} http://{GUARD}:8083/")
+          # The request did arrive: the guard refused the reply to it.
+          guard.succeed(f"journalctl -k -o cat | grep -E '^ARTEX-EGRESS-never .* DST={METADATA} .* SPT=8081 '")
+          assert counted("replies") == 0, "the container's reply to the metadata service's address got out"
+          guard.succeed("docker rm -f published")
 
       with subtest("DNS sent to another server goes to the guard"):
           refused(SITE["api"])
@@ -1155,5 +1213,6 @@ assert lib.assertMsg (
     nativeBuildInputs = old.nativeBuildInputs ++ [
       ctlTests
       baseDomainsTest
+      neverTest
     ];
   })
