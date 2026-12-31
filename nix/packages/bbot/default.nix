@@ -34,6 +34,19 @@ let
     numpy
   ];
 
+  # Temporary: until nixpkgs' legba has sqlx 0.8; Rust 1.100 infers `!`, not `()`, in 0.7.4 (https://github.com/transact-rs/sqlx/issues/4247).
+  legba = pkgs.legba.overrideAttrs (old: {
+    postPatch = (old.postPatch or "") + ''
+      pushd "$cargoDepsCopy"/source-registry-0/sqlx-postgres-0.7.4/src
+      substituteInPlace connection/executor.rs \
+        --replace-fail "recv_expect(MessageFormat::ParseComplete)" "recv_expect::<()>(MessageFormat::ParseComplete)"
+      substituteInPlace copy.rs \
+        --replace-fail "recv_expect(MessageFormat::ReadyForQuery)" "recv_expect::<()>(MessageFormat::ReadyForQuery)" \
+        --replace-fail "conn.stream.recv_expect(MessageFormat::CommandComplete)" "conn.stream.recv_expect::<()>(MessageFormat::CommandComplete)"
+      popd
+    '';
+  });
+
   # deps_ansible, deps_apt and deps_common of the modules, and unarchive's tools.
   moduleTools = with pkgs; [
     bzip2 # unarchive, through tar
