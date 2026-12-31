@@ -685,7 +685,7 @@ let
     }
     ARGIND == 2 {
       for (i = 1; i < NF; i++) {
-        if ($i == "reply" && $NF ~ /^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$/) { name_of[$NF] = $(i + 1); break }
+        if (($i == "reply" || $i == "cached") && $NF ~ /^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$/) { name_of[$NF] = $(i + 1); break }
         if ($i ~ /^query\[(A|AAAA)\]$/) { queried[tolower($(i + 1))]++; break }
       }
       next
