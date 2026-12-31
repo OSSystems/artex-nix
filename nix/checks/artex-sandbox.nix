@@ -80,6 +80,56 @@ let
     doInstallCheck = false;
     allowedReferences = null;
   };
+
+  # An Android device's end of the ADB protocol, for a real adb server: it answers `id` as
+  # Android's shell does, and echoes any other command.
+  adbDevice = pkgs.writeText "adb-device.py" ''
+    import socketserver
+    import struct
+
+
+    class Device(socketserver.BaseRequestHandler):
+        def receive(self, size):
+            data = b""
+            while len(data) < size:
+                chunk = self.request.recv(size - len(data))
+                if not chunk:
+                    raise ConnectionError
+                data += chunk
+            return data
+
+        def send(self, command, arg0, arg1, data=b""):
+            word = int.from_bytes(command, "little")
+            self.request.sendall(struct.pack("<6I", word, arg0, arg1, len(data), sum(data), word ^ 0xFFFFFFFF) + data)
+
+        def handle(self):
+            stream = 0
+            try:
+                while True:
+                    command, arg0, arg1, size, _, _ = struct.unpack("<4s5I", self.receive(24))
+                    data = self.receive(size)
+                    if command == b"CNXN":
+                        self.send(b"CNXN", 0x01000000, 4096, b"device::ro.product.name=test;ro.product.model=Test;ro.product.device=test;")
+                    elif command == b"OPEN":
+                        stream += 1
+                        service = data.rstrip(b"\0").decode()
+                        print(service, flush=True)
+                        self.send(b"OKAY", stream, arg0)
+                        shell = service.removeprefix("shell:")
+                        answer = "uid=2000(shell)" if shell == "id" else f"ran {shell}"
+                        self.send(b"WRTE", stream, arg0, answer.encode() + b"\n")
+                        self.send(b"CLSE", stream, arg0)
+            except ConnectionError:
+                pass
+
+
+    socketserver.ThreadingTCPServer.allow_reuse_address = True
+    socketserver.ThreadingTCPServer(("127.0.0.1", 5555), Device).serve_forever()
+  '';
+  adb = {
+    endpoint = "${site.inscope}:5037";
+    serial = "127.0.0.1:5555";
+  };
 in
 pkgs.testers.runNixOSTest {
   name = "artex-sandbox";
@@ -92,6 +142,7 @@ pkgs.testers.runNixOSTest {
     networking.firewall.allowedTCPPorts = [
       53
       80
+      5037
     ];
     networking.firewall.allowedUDPPorts = [ 53 ];
 
@@ -110,6 +161,19 @@ pkgs.testers.runNixOSTest {
         ];
       };
     };
+
+    # An adb server as on a lab's host, with a device.
+    systemd.services.adb-device = {
+      wantedBy = [ "multi-user.target" ];
+      serviceConfig.ExecStart = "${lib.getExe pkgs.python3} -u ${adbDevice}";
+    };
+    systemd.services.adb-server = {
+      wantedBy = [ "multi-user.target" ];
+      after = [ "adb-device.service" ];
+      environment.HOME = "/tmp";
+      serviceConfig.ExecStart = "${lib.getExe' pkgs.android-tools "adb"} -a nodaemon server start";
+    };
+    environment.systemPackages = with pkgs; [ android-tools ];
 
     services.nginx = {
       enable = true;
@@ -155,6 +219,10 @@ pkgs.testers.runNixOSTest {
         # Options other than the defaults, which only this test sets at run time.
         runnerTokenFile = tokenFile;
         network.bridgeName = "br-sandbox";
+        runner.settings = {
+          ARTEX_ADB_ENDPOINTS = adb.endpoint;
+          ARTEX_ADB_SERIAL = adb.serial;
+        };
         worker.extraPackages = with pkgs; [
           hello
           w3m
@@ -227,6 +295,7 @@ pkgs.testers.runNixOSTest {
       CAPTURE_CA = open("${captureCA}").read()
       CAPTURE_TOKEN = "sandbox-capture-token"
       GO_TESTS = "${goTests}/bin"
+      ADB_SERIAL = "${adb.serial}"
       TOPLEVEL = "${toplevel}"
       TASK_CONTAINERS = "docker ps --quiet --filter label=artex.managed_by=artex-runner"
 
@@ -410,6 +479,25 @@ pkgs.testers.runNixOSTest {
       with subtest("upstream's test that shares a directory with the executor passes, as an ordinary user"):
           test = "TestShareWithExecGroupSkipsSocketsAndFIFOs"
           passed(machine.succeed(f"cd /tmp && runuser -u nobody -- {GO_TESTS}/server.test -test.v -test.run '^{test}$' 2>&1"), [test])
+
+      with subtest("adb in the worker reaches the configured device through the egress proxy, and nothing else of its server"):
+          internet.wait_until_succeeds(f"adb connect {ADB_SERIAL} && adb devices | grep -P '^{ADB_SERIAL}\\tdevice$'", timeout=60)
+          results = run(
+              TOKEN,
+              "scoped",
+              """
+              echo "ID=$(adb shell id)"
+              echo "DEVICES=$(adb devices | grep -c 'device$')"
+              echo "OTHER=$(adb -s other shell id 2>&1)"
+              adb reboot > /dev/null 2>&1; echo "REBOOT=$?"
+              adb kill-server > /dev/null 2>&1
+              """,
+              domains=["inscope.test"],
+          )
+          assert results["ID"] == "uid=2000(shell)" and results["DEVICES"] == "1", results
+          assert "uid=" not in results["OTHER"] and results["REBOOT"] != "0", results
+          internet.succeed(f"adb devices | grep -P '^{ADB_SERIAL}\\tdevice$'")
+          internet.fail("journalctl -u adb-device -o cat | grep reboot")
 
       with subtest("the worker has the panel's skills, as edited on this host, and cannot change them"):
           skill = machine.succeed("ls /var/lib/artex/skills").split()[0]
