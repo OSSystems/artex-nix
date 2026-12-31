@@ -199,7 +199,7 @@ pkgs.testers.runNixOSTest {
       AUDIT = "/var/lib/artex/data/egress-audit"
       CAPTURE_CA = open("${captureCA}").read()
       CAPTURE_TOKEN = "sandbox-capture-token"
-      SWITCH_POOLS = "${toplevel}/specialisation/pools/bin/switch-to-configuration test"
+      TOPLEVEL = "${toplevel}"
       TASK_CONTAINERS = "docker ps --quiet --filter label=artex.managed_by=artex-runner"
 
       # probe NAME CURL-ARGS...: prints NAME=<HTTP status> <curl's exit status>.
@@ -288,6 +288,16 @@ pkgs.testers.runNixOSTest {
 
       def audit(task):
           return [json.loads(line) for line in machine.succeed(f"cat {AUDIT}/{task}/egress.jsonl").splitlines()]
+
+
+      def switch(specialisation):
+          """Switch to one of the test's specialisations, and wait for the panel."""
+          rc, out = machine.execute(f"{TOPLEVEL}/specialisation/{specialisation}/bin/switch-to-configuration test 2>&1")
+          print(out)
+          assert rc == 0, f"the switch exited {rc}"
+          # A switch may restart Docker, and the containers with it.
+          machine.wait_for_unit("artex-panel.service")
+          machine.wait_until_succeeds("docker exec artex true", timeout=60)
 
 
       def bound():
@@ -484,12 +494,7 @@ pkgs.testers.runNixOSTest {
 
       with subtest("a switch that changes the pools succeeds, and the task networks of the earlier ones stay off the host"):
           subnet, _ = host_on_bridge("scoped")
-          rc, out = machine.execute(f"{SWITCH_POOLS} 2>&1")
-          print(out)
-          assert rc == 0, f"the switch exited {rc}"
-          # The switch restarted Docker, and the containers with it.
-          machine.wait_for_unit("artex-panel.service")
-          machine.wait_until_succeeds("docker exec artex true", timeout=60)
+          switch("pools")
           machine.succeed(f"nft get element inet artex-tasks pools '{{ {subnet} }}'")
           # Once Docker is back, the rule holds the pools and the task networks, no more.
           machine.fail("nft get element inet artex-tasks pools '{ 172.27.255.0/24 }'")
