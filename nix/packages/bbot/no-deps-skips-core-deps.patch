@@ -5,7 +5,8 @@ for "disable".
 
 This patch modifies bbot and is under bbot's license, AGPL-3.0.
 
-Temporary: until bbot skips install_core_deps() with deps.behavior "disable" (not reported upstream yet).
+Temporary: until nixpkgs' bbot has the fix for https://github.com/blacklanternsecurity/bbot/issues/3760
+(https://github.com/blacklanternsecurity/bbot/pull/3761, open).
 --- a/bbot/core/helpers/depsinstaller/installer.py
 +++ b/bbot/core/helpers/depsinstaller/installer.py
 @@ -165,6 +165,12 @@

@@ -991,7 +991,7 @@ assert lib.assertMsg (
               f"echo '{SITE['outside']} {TIMEOUT}' > {SAVED}",
               "systemctl start artex-egress-guard",
           )
-          # Temporary: until a reload no longer kills a dnsmasq still starting (open, in the PR's findings).
+          # Temporary: until this module's reload no longer kills a dnsmasq that is still starting.
           reaches("allowed.test", SITE["allowed"])
           guard.succeed("systemctl reload artex-egress-guard")
           refused(SITE["outside"])

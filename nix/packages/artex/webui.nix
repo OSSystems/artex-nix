@@ -24,7 +24,8 @@ buildNpmPackage {
   npmRebuildFlags = [ "--ignore-scripts" ];
 
   # `next build` puts a random build ID in every page, so no two builds match.
-  # Temporary: until ARTEX sets generateBuildId (not reported upstream yet).
+  # Temporary: until an ARTEX release reads NEXT_BUILD_ID (https://github.com/BaaRai/ARTEX/pull/2758,
+  # merged after v0.7.3.1).
   postPatch = ''
     substituteInPlace next.config.mjs --replace-fail \
       'export default nextConfig;' \

@@ -48,7 +48,7 @@ artex.overrideAttrs (old: {
   '';
   # An attribute, not in a phase: phases are environment variables too, and
   # TestSealedEnvironmentHandoff fails on "ARTEX_PG_DSN=" in any of them.
-  # Temporary: until that test anchors its match (not reported upstream yet).
+  # Temporary: until an ARTEX release has https://github.com/BaaRai/ARTEX/pull/2757 (merged after v0.7.3.1).
   ARTEX_PG_DSN = "postgres://${pg.user}:${pg.password}@127.0.0.1:${toString pg.port}/${pg.database}?sslmode=disable";
 
   # Without a database the database tests skip themselves, so check that each
