@@ -306,72 +306,37 @@ let
     table inet artex-tasks
     delete table inet artex-tasks
   '';
-  # Reads the set back, in nft's syntax, when Docker does not answer. An element of a form
-  # it does not know fails the read, rather than drop out of the set.
-  tasksFirewallElements = pkgs.writeText "artex-tasks-elements.jq" ''
-    .nftables[].set.elem[]?
-    | if type == "string" then .
-      elif .prefix then "\(.prefix.addr)/\(.prefix.len)"
-      elif .range then "\(.range[0])-\(.range[1])"
-      else error("an element of unknown form: \(tojson)") end
-  '';
-
-  # The rule set, and the subnets of the runner's task networks: each stays until its task is
-  # deleted, in the pools it came from.
-  loadTasksFirewall = pkgs.writeShellApplication {
-    name = "artex-tasks-firewall";
-    runtimeInputs = with pkgs; [
-      config.virtualisation.docker.package
-      coreutils
-      findutils
-      gawk
-      jq
-      nftables
-    ];
-    text = ''
-      status=0 subnets="" kept=""
-      if ids=$(docker network ls --quiet --filter label=artex.managed_by=artex-runner); then
-        # This fails on a network deleted since, which needs no rule, or on Docker gone silent.
-        subnets=$(xargs -r docker network inspect --format '{{if index .Labels "artex.task"}}{{range .IPAM.Config}}{{println .Subnet}}{{end}}{{end}}' <<< "$ids") \
-          || docker info > /dev/null 2>&1 || status=1
-      else
-        status=1
-      fi
-      if [ "$status" != 0 ]; then
-        # A switch that changes the pools or Docker's package reloads this with Docker stopped.
-        echo "Docker did not answer: the rule keeps the task networks it had" >&2
-        # No table, nothing to keep; a set that cannot be read stops this before the load.
-        if nft list table inet artex-tasks > /dev/null 2>&1; then
-          kept=$(nft -j list set inet artex-tasks pools | jq -r -f ${tasksFirewallElements})
-        fi
-      fi
-      elements=$(printf '%s\n' "$subnets" "$kept" | awk 'NF && !/:/' | paste -sd, -)
-      {
-        cat ${tasksFirewall}
-        [ -z "$elements" ] || echo "add element inet artex-tasks pools { $elements }"
-      } | nft -f -
-      # Without Docker, a reload succeeds, so that the switch does, and a start fails.
-      [ "''${1-}" = reload ] || exit "$status"
-    '';
-  };
   stopTasks = dockerScript "stop-tasks" (with pkgs; [ findutils ]) ''
     docker ps --quiet --filter label=artex.managed_by=artex-runner | xargs -r docker stop
   '';
 
-  # The runner refuses a task network without isolated gateways, which it made before v0.7.3,
-  # while containers are on it. A task's workspace is on this host, and its next command makes its
-  # network and containers again.
-  dropOldTaskNetworks = dockerScript "drop-old-task-networks" (with pkgs; [ findutils ]) ''
-    docker network ls --quiet --filter label=artex.managed_by=artex-runner --filter label=artex.task \
-      | xargs -r docker network inspect --format '{{.Id}} {{.Name}} {{index .Labels "artex.task"}} {{with index .Options "com.docker.network.bridge.gateway_mode_ipv4"}}{{.}}{{end}}' \
-      | while read -r id name task mode; do
-        [ -z "$mode" ] || continue
-        echo "$name is from ARTEX before v0.7.3: removing it and its task's containers"
-        docker ps --all --quiet --filter label=artex.managed_by=artex-runner --filter "label=artex.task=$task" \
-          | xargs -r docker rm --force > /dev/null
-        docker network rm "$id" > /dev/null || echo "cannot remove $name: task $task fails until it is gone" >&2
-      done
-  '';
+  # The task networks that cannot stay: without isolated gateways, as the runner made them before
+  # v0.7.3 and now refuses them, or from earlier address pools, which the firewall rule does not
+  # cover. A task's workspace is on this host, and its next command makes its network and
+  # containers again.
+  dropOldTaskNetworks =
+    dockerScript "drop-old-task-networks"
+      (with pkgs; [
+        findutils
+        grepcidr
+      ])
+      ''
+        docker network ls --quiet --filter label=artex.managed_by=artex-runner --filter label=artex.task \
+          | xargs -r docker network inspect --format '{{.Id}} {{.Name}} {{index .Labels "artex.task"}} {{range .IPAM.Config}}{{.Subnet}}{{end}} {{with index .Options "com.docker.network.bridge.gateway_mode_ipv4"}}{{.}}{{end}}' \
+          | while read -r id name task subnet mode; do
+            if [ -z "$mode" ]; then
+              reason="from ARTEX before v0.7.3"
+            elif ! grepcidr ${lib.escapeShellArg (lib.concatStringsSep " " pools)} <<< "$subnet" > /dev/null; then
+              reason="outside Docker's address pools"
+            else
+              continue
+            fi
+            echo "$name is $reason: removing it and its task's containers"
+            docker ps --all --quiet --filter label=artex.managed_by=artex-runner --filter "label=artex.task=$task" \
+              | xargs -r docker rm --force > /dev/null
+            docker network rm "$id" > /dev/null || echo "cannot remove $name: task $task fails until it is gone" >&2
+          done
+      '';
 
   setup =
     dockerScript "setup"
@@ -798,8 +763,10 @@ in
         taken from: the runner creates one per task and keeps it until the
         task is deleted, so Docker's own pools, of 31 networks, run out. On
         Docker's bridges, `br-*`, the module drops new connections to this
-        host from the pools, and from the task networks of earlier pools:
-        another Docker network on this host whose containers reach it needs a
+        host from the pools. After a change, the runner's start removes the
+        networks and containers of the tasks from earlier pools, and a
+        task's next command makes them again; its workspace stays. Another
+        Docker network on this host whose containers reach it needs a
         subnet of its own. Keep the pools clear of the stack's networks,
         172.31.250.0/24 to 172.31.253.0/24, of docker0's, ${bridgeIp} by
         default, and of this host's own networks: on a bridge of this host
@@ -951,8 +918,8 @@ in
       serviceConfig = {
         Type = "oneshot";
         RemainAfterExit = true;
-        ExecStart = lib.getExe loadTasksFirewall;
-        ExecReload = "${lib.getExe loadTasksFirewall} reload";
+        ExecStart = "${nft} -f ${tasksFirewall}";
+        ExecReload = "${nft} -f ${tasksFirewall}";
         # The task containers stop first, so that none runs on without the rule; the runner
         # starts each again at its task's next command. The table goes even without Docker.
         ExecStop = [
@@ -1085,9 +1052,6 @@ in
           SyslogIdentifier = "artex-runner";
           ExecStartPre = [
             (lib.getExe dropOldTaskNetworks)
-            # A switch that changes Docker reloads the rule while Docker is stopped; the runner
-            # starts again after Docker, and before any worker: the rule gets the networks here.
-            (lib.getExe loadTasksFirewall)
             (lib.getExe runnerPrepare)
           ];
           ExecStart = start "runner" runnerArgs;
