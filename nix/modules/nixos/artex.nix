@@ -8,6 +8,8 @@
 }:
 let
   cfg = config.services.artex;
+  # The egress guard is a module of its own: it may not be imported, or may guard another network.
+  guarded = cfg.egressGuard.enable or false && cfg.egressGuard.gateway == networks.default.gateway;
 
   inherit (pkgs.stdenv.hostPlatform) system;
   inherit (flake.lib) imageRef;
@@ -572,6 +574,11 @@ let
     "--network=${networks.runner.name}"
     "--network=${networks.capture.name}"
     "--add-host=host.docker.internal:host-gateway"
+  ]
+  # The guard allows the addresses that its own resolver gives. Docker asks a resolver on loopback
+  # from the host's network, past the guard's redirect.
+  ++ lib.optional guarded "--dns=${networks.default.gateway}"
+  ++ [
     "--security-opt=no-new-privileges=true"
     "--publish=${publish cfg.bindAddress 8787}"
     "--publish=${publish "127.0.0.1" 8788}"
@@ -1094,7 +1101,7 @@ in
       containerService
       {
         description = "ARTEX panel";
-        after = [ "artex-runner.service" ];
+        after = [ "artex-runner.service" ] ++ lib.optional guarded "artex-egress-guard.service";
         wants = [ "artex-runner.service" ];
         serviceConfig = {
           RuntimeDirectory = "artex-panel";
