@@ -9,8 +9,9 @@ let
   inherit (pkgs) lib;
   inherit (perSystem.self) artex;
 in
-flake.lib.image pkgs {
+flake.lib.image pkgs artex {
   name = "artex-runner";
+  dockerfile = "Dockerfile.runner";
   packages = with pkgs; [
     curl
     dash
@@ -20,13 +21,5 @@ flake.lib.image pkgs {
     mkdir -p usr/local/bin
     cp ${artex}/bin/artex-runner usr/local/bin/
   '';
-  config = {
-    Entrypoint = [ "/usr/local/bin/artex-runner" ];
-    ExposedPorts."8789/tcp" = { };
-    Labels = {
-      "org.opencontainers.image.title" = "ARTEX runner";
-      "org.opencontainers.image.version" = artex.version;
-    };
-  };
   meta.description = "ARTEX sandbox runner image";
 }

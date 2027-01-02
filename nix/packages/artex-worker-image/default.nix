@@ -14,15 +14,10 @@ let
   # The runner's PYTHONPYCACHEPREFIX. The rootfs is read-only, so the bytecode is built here.
   pycachePrefix = "usr/local/lib/artex-pycache";
 in
-flake.lib.image pkgs {
+flake.lib.image pkgs artex {
   name = "artex-worker";
+  dockerfile = "Dockerfile.worker";
   packages = flake.lib.debianBase pkgs ++ [ (lib.hiPrio artex-worker-tools) ] ++ extraPackages;
-  users.exec = {
-    uid = 10001;
-    gid = 10001;
-    home = "/home/exec";
-    shell = "/bin/bash";
-  };
   extraCommands = ''
     mkdir -p boot usr/local/bin workspace home/exec mnt/extra opt app usr/local/lib/artex-adb ${pycachePrefix}
     # Upstream's Landlock policy (landlock/worker_policy.go), which the runner applies to each
@@ -51,25 +46,6 @@ flake.lib.image pkgs {
   fakeRootCommands = ''
     chown 10001:10001 workspace home/exec
   '';
-  config = {
-    User = "10001:10001";
-    WorkingDir = "/workspace";
-    Env = [
-      "HOME=/home/exec"
-      "LANG=C.UTF-8"
-      "TERM=xterm"
-      "WORDLISTS_DIR=/opt/wordlists"
-      "FFUF_WORDLISTS_DIR=/opt/wordlists"
-    ];
-    Cmd = [
-      "sleep"
-      "infinity"
-    ];
-    Labels = {
-      "org.opencontainers.image.title" = "ARTEX worker";
-      "org.opencontainers.image.version" = artex.version;
-    };
-  };
   passthru = { inherit pycachePrefix; };
   meta.description = "ARTEX per-task worker image";
 }
