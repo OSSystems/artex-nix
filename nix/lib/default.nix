@@ -317,16 +317,16 @@ in
       })
     ];
 
+  # The configuration and the users are those of `dockerfile`, in ARTEX's source, but for `env`.
   image =
-    pkgs:
+    pkgs: artex:
     {
       name,
+      dockerfile,
       packages,
-      users ? { },
-      path ? "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
+      env ? { },
       extraCommands ? "",
       fakeRootCommands ? "",
-      config ? { },
       meta ? { },
       passthru ? { },
     }:
@@ -341,39 +341,66 @@ in
         ];
         extraPrefix = "/usr";
       };
-      accounts = lib.mapAttrsToList (name: user: user // { inherit name; }) users;
-      passwd = lib.concatStrings (
-        [ "root:x:0:0:root:/root:/bin/bash\n" ]
-        ++ map (u: "${u.name}:x:${toString u.uid}:${toString u.gid}::${u.home}:${u.shell}\n") accounts
-        ++ [ "nobody:x:65534:65534:nobody:/nonexistent:/usr/sbin/nologin\n" ]
-      );
-      group = lib.concatStrings (
-        [ "root:x:0:\n" ]
-        ++ map (u: "${u.name}:x:${toString u.gid}:\n") accounts
-        ++ [ "nogroup:x:65534:\n" ]
-      );
-    in
-    pkgs.dockerTools.streamLayeredImage {
-      inherit name fakeRootCommands passthru;
-      contents = with pkgs; [
-        usr
-        dockerTools.caCertificates
-      ];
-      extraCommands = ''
-        ln -s usr/bin bin
-        ln -s usr/sbin sbin
-        mkdir -p -m 1777 tmp var/tmp
-        printf %s ${lib.escapeShellArg passwd} > etc/passwd
-        printf %s ${lib.escapeShellArg group} > etc/group
-        echo 'hosts: files dns' > etc/nsswitch.conf
-      ''
-      + extraCommands;
-      config = config // {
-        Env = [ "PATH=${path}" ] ++ config.Env or [ ];
+      upstream =
+        pkgs.runCommand "${name}-upstream"
+          { nativeBuildInputs = with pkgs; [ (python3.withPackages (ps: [ ps.dockerfile-parse ])) ]; }
+          ''
+            mkdir $out
+            python3 ${./image-config.py} ${artex.src}/${dockerfile} \
+              "{\"ARTEX_VERSION\": \"${artex.version}\", \"ARTEX_REVISION\": \"$(< ${artex.src}/COMMIT)\"}" $out
+          '';
+      stream = pkgs.dockerTools.streamLayeredImage {
+        inherit name fakeRootCommands passthru;
+        contents = with pkgs; [
+          usr
+          dockerTools.caCertificates
+        ];
+        extraCommands = ''
+          ln -s usr/bin bin
+          ln -s usr/sbin sbin
+          mkdir -p -m 1777 tmp var/tmp
+          {
+            echo root:x:0:0:root:/root:/bin/bash
+            cat ${upstream}/passwd
+            echo nobody:x:65534:65534:nobody:/nonexistent:/usr/sbin/nologin
+          } > etc/passwd
+          {
+            echo root:x:0:
+            cat ${upstream}/group
+            echo nogroup:x:65534:
+          } > etc/group
+          echo 'hosts: files dns' > etc/nsswitch.conf
+        ''
+        + extraCommands;
+        meta = {
+          platforms = [ "x86_64-linux" ];
+        }
+        // meta;
       };
-      meta = {
-        platforms = [ "x86_64-linux" ];
-      }
-      // meta;
-    };
+      # dockerTools takes the configuration at evaluation, and this one is known once the source is.
+      conf = stream.conf.overrideAttrs (old: {
+        env = (old.env or { }) // {
+          ours = builtins.toJSON (
+            { PATH = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"; } // env
+          );
+        };
+        buildCommand = old.buildCommand + ''
+          jq --slurpfile upstream ${upstream}/config.json --argjson ours "$ours" '
+            .config = $upstream[0]
+            | .config.Env = ($upstream[0].Env + $ours | to_entries | map("\(.key)=\(.value)"))
+          ' $out > conf
+          cp conf $out
+        '';
+      });
+    in
+    stream.overrideAttrs (old: {
+      inherit conf;
+      passthru = old.passthru // {
+        inherit conf;
+        # As dockerTools names it, from the configuration.
+        imageTag = lib.head (
+          lib.splitString "-" (baseNameOf (builtins.unsafeDiscardStringContext conf.outPath))
+        );
+      };
+    });
 }

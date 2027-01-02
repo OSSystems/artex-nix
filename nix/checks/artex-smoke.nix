@@ -1,6 +1,5 @@
-# Tests of services.artex: each option's effect, and a host whose stack boots on images that
-# match upstream's Dockerfiles but for the differences listed here, with no secret in the Nix
-# store or the journal.
+# Tests of services.artex: what its options refuse, and a host whose stack boots, with no secret
+# in the Nix store or the journal.
 {
   pkgs,
   flake,
@@ -305,176 +304,6 @@ let
 
   failedEvalChecks = lib.attrNames (lib.filterAttrs (_: passed: !passed) evalChecks);
 
-  upstreamImagesScript = pkgs.writeText "upstream-images.py" ''
-    """Each image's configuration as upstream's Dockerfiles build it and docker shows it:
-    the last stage's instructions over its base image's configuration."""
-
-    import json
-    import re
-    import shlex
-    import sys
-
-    # The base images' configuration. None: a value about the base's own build, not compared.
-    BASES = {
-        "debian:bookworm-slim": {
-            "Env": {"PATH": "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"},
-            "Cmd": ["bash"],
-        },
-        "python:3.12-slim-bookworm": {
-            "Env": {
-                "PATH": "/usr/local/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
-                "LANG": "C.UTF-8",
-                "GPG_KEY": None,
-                "PYTHON_VERSION": None,
-                "PYTHON_SHA256": None,
-            },
-            "Cmd": ["python3"],
-        },
-    }
-
-    OPTIONS = {
-        "-u": "uid",
-        "--uid": "uid",
-        "-g": "gid",
-        "--gid": "gid",
-        "-d": "home",
-        "--home-dir": "home",
-        "-s": "shell",
-        "--shell": "shell",
-    }
-
-
-    def last_stage(path):
-        instructions, current = [], ""
-        with open(path) as dockerfile:
-            for line in dockerfile:
-                line = line.strip()
-                if not line or line.startswith("#"):
-                    continue
-                if line.endswith("\\"):
-                    current += line[:-1] + " "
-                    continue
-                instructions.append(current + line)
-                current = ""
-        start = max(i for i, line in enumerate(instructions) if line.split()[0].upper() == "FROM")
-        return instructions[start:]
-
-
-    def substitute(value, scope):
-        return re.sub(r"\$\{(\w+)\}|\$(\w+)", lambda m: scope.get(m.group(1) or m.group(2)) or "", value)
-
-
-    def accounts(command):
-        """The passwd and group lines of a RUN's useradd and groupadd calls."""
-        passwd, group = [], []
-        words = shlex.split(command)
-        for i, word in enumerate(words):
-            if word not in ("useradd", "groupadd"):
-                continue
-            options, rest, name = {}, iter(words[i + 1:]), None
-            for arg in rest:
-                if arg in OPTIONS:
-                    options[OPTIONS[arg]] = next(rest)
-                elif not arg.startswith("-"):
-                    name = arg.rstrip(";")
-                    break
-            if name is None:
-                sys.exit(f"{word} without a name: {command}")
-            if word == "groupadd":
-                group.append(f"{name}:x:{options['gid']}:")
-            else:
-                home = options.get("home", "/home/" + name)
-                shell = options.get("shell", "/bin/sh")
-                passwd.append(f"{name}:x:{options['uid']}:{options['gid']}::{home}:{shell}")
-        return passwd, group
-
-
-    def image(path, build_args):
-        stage = last_stage(path)
-        base = [word for word in stage[0].split()[1:] if not word.startswith("--")][0].split("@")[0]
-        config = {
-            "User": "",
-            "WorkingDir": "",
-            "Entrypoint": None,
-            "Cmd": BASES[base]["Cmd"],
-            "Env": dict(BASES[base]["Env"]),
-            "ExposedPorts": [],
-            "Volumes": [],
-            "Labels": {},
-        }
-        args, cmd_set, passwd, group = {}, False, [], []
-        for instruction in stage[1:]:
-            keyword, _, rest = instruction.partition(" ")
-            keyword, rest = keyword.upper(), rest.strip()
-            scope = {**args, **{k: v for k, v in config["Env"].items() if v is not None}}
-            if keyword == "ARG":
-                name, _, default = rest.partition("=")
-                args[name] = build_args.get(name, default)
-            elif keyword in ("ENV", "LABEL"):
-                for pair in shlex.split(rest):
-                    name, _, value = pair.partition("=")
-                    config["Env" if keyword == "ENV" else "Labels"][name] = substitute(value, scope)
-            elif keyword == "USER":
-                config["User"] = rest
-            elif keyword == "WORKDIR":
-                config["WorkingDir"] = rest
-            elif keyword == "EXPOSE":
-                config["ExposedPorts"] += [p if "/" in p else p + "/tcp" for p in rest.split()]
-            elif keyword == "VOLUME":
-                config["Volumes"] += json.loads(rest)
-            elif keyword == "ENTRYPOINT":
-                config["Entrypoint"] = json.loads(rest)
-                # As docker build does: an entrypoint drops the base's command.
-                if not cmd_set:
-                    config["Cmd"] = None
-            elif keyword == "CMD":
-                config["Cmd"], cmd_set = json.loads(rest), True
-            elif keyword == "RUN":
-                if re.search(r"\b(useradd|groupadd)\b", rest):
-                    users, groups = accounts(rest)
-                    passwd += users
-                    group += groups
-            elif keyword not in ("COPY", "ADD"):
-                sys.exit(f"{path}: {keyword} is not handled")
-        return {"config": config, "passwd": passwd, "group": group}
-
-
-    source, build_args = sys.argv[1], json.loads(sys.argv[2])
-    images = {}
-    for pair in sys.argv[3:]:
-        name, _, dockerfile = pair.partition("=")
-        images[name] = image(f"{source}/{dockerfile}", build_args)
-    json.dump(images, sys.stdout, indent=2, sort_keys=True)
-  '';
-
-  upstreamImages = pkgs.runCommand "artex-upstream-images" { } ''
-    mkdir $out
-    ${lib.getExe pkgs.python3} -I ${upstreamImagesScript} ${artex.src} \
-      "{\"ARTEX_VERSION\": \"${artex.version}\", \"ARTEX_REVISION\": \"$(< ${artex.src}/COMMIT)\"}" \
-      artex=Dockerfile artex-runner=Dockerfile.runner artex-worker=Dockerfile.worker \
-      artex-egress-proxy=Dockerfile.egress-proxy > $out/images.json
-  '';
-
-  # The commit is known only once the source is fetched: the label would need IFD.
-  revisionLabel = "Labels org.opencontainers.image.revision";
-
-  # Where each image differs from upstream's: the test fails on any other difference.
-  differences = {
-    artex = [
-      # nuclei finds no templates through a link, so the variable names the store path
-      # that /opt/nuclei-templates links to.
-      "Env NUCLEI_TEMPLATES_DIR"
-      # The python base image's description of its own CPython build.
-      "Env GPG_KEY"
-      "Env PYTHON_VERSION"
-      "Env PYTHON_SHA256"
-      revisionLabel
-    ];
-    artex-runner = [ revisionLabel ];
-    artex-worker = [ revisionLabel ];
-    artex-egress-proxy = [ revisionLabel ];
-  };
-
   test = pkgs.testers.runNixOSTest {
     name = "artex-smoke";
 
@@ -524,54 +353,11 @@ let
         MARKER = "${marker}"
         ENV_FILE = "${envFile}"
         IMAGE_SKILLS = "${images.panel.skills}"
-        UPSTREAM = json.load(open("${upstreamImages}/images.json"))
-        DIFFERENCES = json.loads('${builtins.toJSON differences}')
         REFS = json.loads('${builtins.toJSON refs}')
-        ABSENT = "(absent)"
 
 
         def docker_json(command):
             return json.loads(machine.succeed(command))
-
-
-        def config_differences(upstream, config):
-            """Each field of an image's configuration that differs from upstream's: (upstream, here)."""
-            env = dict(entry.split("=", 1) for entry in config.get("Env") or [])
-            labels = config.get("Labels") or {}
-            triples = [
-                *[(field, upstream[field], config.get(field) or "") for field in ["User", "WorkingDir"]],
-                *[(field, upstream[field], config.get(field)) for field in ["Entrypoint", "Cmd"]],
-                *[(field, sorted(upstream[field]), sorted(config.get(field) or {})) for field in ["ExposedPorts", "Volumes"]],
-                # None upstream: a value of the base image's own build, compared only for its absence.
-                *[
-                    (f"Env {name}", upstream["Env"].get(name, ABSENT), env.get(name, ABSENT))
-                    for name in sorted(set(env) | set(upstream["Env"]))
-                    if not (upstream["Env"].get(name, ABSENT) is None and name in env)
-                ],
-                *[
-                    (f"Labels {name}", upstream["Labels"].get(name, ABSENT), labels.get(name, ABSENT))
-                    for name in sorted(set(labels) | set(upstream["Labels"]))
-                ],
-            ]
-            return {key: (want, have) for key, want, have in triples if want != have}
-
-
-        def image_accounts(ref):
-            """The passwd and group lines of an image."""
-            machine.succeed(f"docker create --name accounts {ref}")
-            accounts = {table: machine.succeed(f"docker cp accounts:/etc/{table} - | tar -xO").splitlines() for table in ["passwd", "group"]}
-            machine.succeed("docker rm -v accounts")
-            return accounts
-
-
-        def account_differences(upstream, accounts):
-            """The users and groups upstream's Dockerfile adds that the image lacks."""
-            return {
-                f"{table} {line.split(':')[0]}": (line, ABSENT)
-                for table in ["passwd", "group"]
-                for line in upstream[table]
-                if line not in accounts[table]
-            }
 
 
         machine.start()
@@ -741,17 +527,6 @@ let
             machine.succeed("test -d /nix/.rw-store")
             for secret in [MARKER, token, password]:
                 machine.fail(f"grep -rqF -- '{secret}' /nix/.rw-store")
-
-        with subtest("the images match upstream's Dockerfiles, but for the differences listed"):
-            for name, ref in REFS.items():
-                config = docker_json(f"docker image inspect --format '{{{{json .Config}}}}' {ref}")
-                found = {
-                    **config_differences(UPSTREAM[name]["config"], config),
-                    **account_differences(UPSTREAM[name], image_accounts(ref)),
-                }
-                for key, (want, have) in sorted(found.items()):
-                    print(f"{name}: {key}: upstream {want!r}, here {have!r}")
-                assert sorted(found) == sorted(DIFFERENCES[name]), f"{name}: differences {sorted(found)}, listed {sorted(DIFFERENCES[name])}"
 
         with subtest("artex-images loads an image again when its tag names another, and keeps tags it did not load"):
             egress = REFS["artex-egress-proxy"]

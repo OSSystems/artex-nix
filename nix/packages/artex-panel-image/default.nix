@@ -35,8 +35,9 @@ let
     "subfinder"
   ];
 in
-flake.lib.image pkgs {
+flake.lib.image pkgs artex {
   name = "artex";
+  dockerfile = "Dockerfile";
   packages =
     flake.lib.debianBase pkgs
     ++ (with pkgs; [
@@ -44,14 +45,13 @@ flake.lib.image pkgs {
       playwright
       nodejs_22
     ]);
-  users.artex-exec = {
-    uid = 10001;
-    gid = 10001;
-    home = "/app/data/exec-home";
-    shell = "/usr/sbin/nologin";
+  env = {
+    # The python image prepends /usr/local/bin to Debian's PATH.
+    PATH = "/usr/local/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin";
+    LANG = "C.UTF-8";
+    # nuclei finds no templates through a link, so not /opt/nuclei-templates.
+    NUCLEI_TEMPLATES_DIR = "${artex-panel-tools.nucleiTemplates}";
   };
-  # The python image prepends /usr/local/bin to Debian's PATH.
-  path = "/usr/local/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin";
   extraCommands = ''
     mkdir -p app/keys usr/local/bin opt root/.cache
     for program in ${lib.escapeShellArgs usrLocalBin}; do
@@ -69,37 +69,6 @@ flake.lib.image pkgs {
     chmod 0711 app root
     chmod 0700 app/keys
   '';
-  config = {
-    Entrypoint = [ "/app/start.sh" ];
-    Cmd = [
-      "-addr"
-      ":8787"
-      "-proxy"
-      ":8788"
-    ];
-    WorkingDir = "/app";
-    Env = [
-      "LANG=C.UTF-8"
-      # nuclei finds no templates through a link, so not /opt/nuclei-templates.
-      "NUCLEI_TEMPLATES_DIR=${artex-panel-tools.nucleiTemplates}"
-      "DISABLE_NUCLEI_TEMPLATES_PUBLIC_DOWNLOAD=true"
-      "WORDLISTS_DIR=/opt/wordlists"
-      "FFUF_WORDLISTS_DIR=/opt/wordlists"
-      "PLAYWRIGHT_BROWSERS_PATH=/root/.cache/ms-playwright"
-    ];
-    ExposedPorts = {
-      "8787/tcp" = { };
-      "8788/tcp" = { };
-    };
-    Volumes = {
-      "/app/data" = { };
-      "/app/keys" = { };
-    };
-    Labels = {
-      "org.opencontainers.image.title" = "ARTEX";
-      "org.opencontainers.image.version" = artex.version;
-    };
-  };
   # The skills it carries in /app/skills, for services.artex to keep in its state.
   passthru.skills = "${artex.src}/skills";
   meta.description = "ARTEX panel image";
