@@ -2,10 +2,11 @@
 #   jq -f plan.jq <input.json>
 # input: {base, packages: packages.nix's selected, releases: {<repo>: GitHub's releases, newest first; null if unread}, open, closed}
 
-# MAJOR.MINOR.PATCH without leading zeros, as pins.jq reads ARTEX's pins.
-def release: test("^(0|[1-9][0-9]*)\\.(0|[1-9][0-9]*)\\.(0|[1-9][0-9]*)$");
+# MAJOR.MINOR.PATCH without leading zeros, as pins.jq reads ARTEX's pins, or with the fourth
+# part of a hotfix, as ARTEX v0.7.3.1.
+def release: test("^(0|[1-9][0-9]*)(\\.(0|[1-9][0-9]*)){2,3}$");
 def parts: split(".") | map(tonumber);
-# The version of a vMAJOR.MINOR.PATCH tag; no output for any other tag.
+# The version of a release's tag, v and the version; no output for any other tag.
 def tagged: select(startswith("v") and (ltrimstr("v") | release)) | ltrimstr("v");
 def unfollowable($releases):
   .attr as $attr

@@ -33,7 +33,7 @@ let
   );
   currentRun = pkgs.writeText "current-run" (
     lib.concatStrings (
-      lib.mapAttrsToList (attr: version: "ARTEX v0.7.3 pins ${attr} ${version}\n") current
+      lib.mapAttrsToList (attr: version: "ARTEX v0.7.3.1 pins ${attr} ${version}\n") current
     )
   );
   # ARTEX v0.7.1's pins, which bundle Chromium 155 and 156: below each floor.
@@ -210,7 +210,7 @@ pkgs.runCommand "browser-registry"
     grep -F 'copies disagree on chromium-1' disagree.log
 
     playwright-browsers-update --help
-    for ref in main 1418228fc374b9df6bcb2fa1dded695571bf7ceb v0.7 v0.8.0-rc.1 v0.07.2 ""; do
+    for ref in main 1418228fc374b9df6bcb2fa1dded695571bf7ceb v0.7 v0.8.0-rc.1 v0.07.2 v0.7.3.01 v0.7.3.1.1 ""; do
       status=0
       playwright-browsers-update "$ref" 2>/dev/null || status=$?
       if (( status != 2 )); then
@@ -218,12 +218,12 @@ pkgs.runCommand "browser-registry"
         exit 1
       fi
     done
-    # v0.7.3 passes the ref check and pins.jq, then fails: no checkout to update.
+    # v0.7.3.1 passes the ref check and pins.jq, then fails: no checkout to update.
     status=0
     ARTEX_DOCKERFILE=${dockerfile "current" (args current)} \
-      playwright-browsers-update v0.7.3 >update.log 2>&1 || status=$?
-    if (( status == 0 || status == 2 )) || ! diff ${currentRun} <(grep '^ARTEX v0.7.3 pins ' update.log); then
-      echo "the update script did not take v0.7.3's pins (exit $status):" >&2
+      playwright-browsers-update v0.7.3.1 >update.log 2>&1 || status=$?
+    if (( status == 0 || status == 2 )) || ! diff ${currentRun} <(grep '^ARTEX v0.7.3.1 pins ' update.log); then
+      echo "the update script did not take v0.7.3.1's pins (exit $status):" >&2
       cat update.log >&2
       exit 1
     fi
