@@ -7,13 +7,13 @@ let
 in
 pkgs.buildGo126Module (finalAttrs: {
   pname = "artex";
-  version = "0.7.3.1";
+  version = "0.7.3";
 
   src = pkgs.fetchFromGitHub {
     owner = "BaaRai";
     repo = "ARTEX";
     tag = "v${finalAttrs.version}";
-    hash = "sha256-7EafEUC83mHg2RrehgSq8qImbYS6eTgog+nvheTXrhs=";
+    hash = "sha256-Og5TnkKm7f1XY3z14ndJrJ8G9Vyy+/A+1IU4AnrnYd8=";
     # postCheckout makes this a git checkout, like upstream's image builds: it
     # keeps the export-ignore paths the release tarball drops.
     postCheckout = ''
