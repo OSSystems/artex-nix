@@ -3,7 +3,7 @@
 { pkgs, perSystem, ... }:
 let
   inherit (pkgs) lib;
-  inherit (perSystem.self) playwright-browsers;
+  inherit (perSystem.self) artex playwright-browsers;
   inherit (playwright-browsers) pins;
 
   packages = map (name: perSystem.self.${name}) (lib.attrNames pins);
@@ -187,7 +187,6 @@ pkgs.runCommand "browser-registry"
       exit 1
     fi
 
-    # As ARTEX's findChromium picks (server/sharedbrowser.go, v0.7.3.1).
     newest=$(printf '%s\n' "$PLAYWRIGHT_BROWSERS_PATH"/chromium-[0-9]*/chrome-linux64/chrome | sort -V | tail -n 1)
     if [[ $newest != "${playwright-browsers.chromiumExecutable}" ]]; then
       echo "chromiumExecutable is ${playwright-browsers.chromiumExecutable}, ARTEX would pick $newest" >&2
@@ -218,7 +217,7 @@ pkgs.runCommand "browser-registry"
         exit 1
       fi
     done
-    # v0.7.3.1 passes the ref check and pins.jq, then fails: no checkout to update.
+    # Past the ref check and pins.jq, it fails: no checkout to update.
     status=0
     ARTEX_DOCKERFILE=${dockerfile "current" (args current)} \
       playwright-browsers-update v0.7.3.1 >update.log 2>&1 || status=$?
@@ -243,7 +242,16 @@ pkgs.runCommand "browser-registry"
     }
     pinsJson=${playwright-browsers.pinsJson}
 
-    for file in ${dockerfile "current" (args current)} \
+    pinsTest=${artex.src}/server/playwright_pins_test.go
+    sed -nE 's/^\t"(PLAYWRIGHT[A-Z_]*_VERSION)": +"([^"]+)",$/\1 \2/p' "$pinsTest" | sort >upstream-floors
+    grep -oE 'bundles Chromium older than [0-9.]+' "$pinsTest" | sed 's/.* /chromium /' >>upstream-floors
+    jq -r '(.pins[] | "\(.arg) \(.floor)"), "chromium \(.chromiumFloor)"' "$pinsJson" | sort -f >floors
+    if ! diff <(sort -f upstream-floors) floors; then
+      echo "the floors in playwright-browsers are not those of ARTEX's server/playwright_pins_test.go" >&2
+      exit 1
+    fi
+
+    for file in ${artex.src}/Dockerfile ${dockerfile "current" (args current)} \
       ${dockerfile "repeated" (args current + args current)}; do
       pins "$file" "$pinsJson" >pins.txt
       if ! diff ${currentPins} pins.txt; then

@@ -5,7 +5,6 @@
 let
   inherit (pkgs) lib;
 in
-# The Go minor upstream builds with (Dockerfiles, go.mod, v0.7.3.1).
 pkgs.buildGo126Module (finalAttrs: {
   pname = "artex";
   version = "0.7.3.1";
@@ -26,7 +25,6 @@ pkgs.buildGo126Module (finalAttrs: {
 
   subPackages = [ "cmd/..." ];
 
-  # build.sh's flags (v0.7.3.1).
   env.CGO_ENABLED = 0;
   tags = [ "embedui" ];
   ldflags = [
@@ -58,23 +56,24 @@ pkgs.buildGo126Module (finalAttrs: {
     "TestExecModeAppliesWorkerPolicy"
     "TestExecModePolicyIsInheritedByDetachedChild"
     "TestExecModeRequiredEnforces"
-    # This one sets a directory's setgid bit, which Nix's build sandbox refuses. Temporary: until an
-    # ARTEX release has https://github.com/BaaRai/ARTEX/pull/2756 (merged after v0.7.3.1), which skips it here.
+    # This one sets a directory's setgid bit, which Nix's build sandbox refuses. Temporary: until
+    # an ARTEX release has https://github.com/BaaRai/ARTEX/pull/2756, which skips it here.
     "TestShareWithExecGroupSkipsSocketsAndFIFOs"
   ];
   checkPhase = ''
     runHook preCheck
     # As buildGoModule's own checkPhase does.
     export GOFLAGS=''${GOFLAGS//-trimpath/}
-    # Temporary, as the next one: until an ARTEX release has https://github.com/BaaRai/ARTEX/pull/2755
-    # (merged after v0.7.3.1), which finds bash on PATH and needs no /usr/bin/env.
+    # Temporary, as the next one: until an ARTEX release has https://github.com/BaaRai/ARTEX/pull/2755,
+    # which finds bash on PATH and needs no /usr/bin/env.
     substituteInPlace cmd/artex/egress_guard_export_test.go \
       --replace-fail '#!/usr/bin/env bash' "#!$(type -P bash)"
     # The wrapper's tests look for bash in Debian's directories only.
     substituteInPlace cmd/artex-exec-wrap/main_linux_test.go \
       --replace-fail '"PATH=/usr/local/sbin:' "\"PATH=$PATH:/usr/local/sbin:"
-    # v0.7.3.1's own compose pins fail this test, which wants three version parts. Temporary: until an
-    # ARTEX release has https://github.com/BaaRai/ARTEX/commit/2a8fffd56cb7498038881434821a9bab525a9734,
+    # The compose files' image tags can have four version parts, and this test wants three.
+    # Temporary: until an ARTEX release has
+    # https://github.com/BaaRai/ARTEX/commit/2a8fffd56cb7498038881434821a9bab525a9734,
     # whose pattern this is.
     substituteInPlace sandbox/dockerfile_pins_test.go \
       --replace-fail 'semverRe := regexp.MustCompile(`^\d+\.\d+\.\d+$`)' \
@@ -111,7 +110,6 @@ pkgs.buildGo126Module (finalAttrs: {
     webui = pkgs.callPackage ./webui.nix {
       inherit (finalAttrs) version src;
     };
-    # Upstream's PostgreSQL (docker-compose.yml and CI, v0.7.3.1).
     postgresql = pkgs.postgresql_16;
   };
 

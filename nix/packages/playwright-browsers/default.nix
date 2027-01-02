@@ -7,10 +7,8 @@ let
 
   builds = lib.importJSON ./browsers.json;
 
-  # The oldest Chromium ARTEX accepts (server/playwright_pins_test.go, v0.7.3.1).
   chromiumFloor = "157.0.8103.50";
 
-  # The Dockerfile ARGs and floors in that test's playwrightMinimumPins.
   pins = {
     playwright = {
       arg = "PLAYWRIGHT_VERSION";
@@ -120,7 +118,7 @@ let
     map (build: lib.nameValuePair build.directory (component.${build.name} build)) builds
   );
 
-  # As ARTEX's findChromium picks (server/sharedbrowser.go, v0.7.3.1).
+  # ARTEX picks the highest revision too.
   newest =
     name:
     lib.last (

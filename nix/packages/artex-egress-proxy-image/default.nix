@@ -1,5 +1,3 @@
-# The per-task egress proxy image of upstream's Dockerfile.egress-proxy (BaaRai/ARTEX v0.7.3.1).
-# The runner starts one per task.
 {
   pkgs,
   perSystem,

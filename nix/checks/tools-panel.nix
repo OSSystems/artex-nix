@@ -1,5 +1,3 @@
-# artex-panel-tools, offline, against the upstream panel image (BaaRai/ARTEX
-# v0.7.3.1, Dockerfile).
 {
   pkgs,
   perSystem,
@@ -264,85 +262,104 @@ flake.lib.toolsCheck pkgs {
     "telnetlib"
   ];
 
-  # What the upstream Dockerfile (v0.7.3.1) pins, with bbot, meteorjson and the Python
-  # packages from its locks. requirements-system.lock has lxml 6.2.1 and urllib3 2.8.1, which
-  # nixpkgs does not have yet: those two keep v0.7.2's pins.
+  upstream = perSystem.self.artex.src;
   pins = with pkgs; [
     {
       pkg = dalfox;
-      pin = "3.2.4";
+      file = "Dockerfile";
+      prefix = "ARG DALFOX_VERSION=";
     }
     {
       pkg = ffuf;
-      pin = "2.3.0";
+      file = "Dockerfile";
+      prefix = "ARG FFUF_VERSION=";
     }
     {
       pkg = httpx;
-      pin = "1.12.0";
+      file = "Dockerfile";
+      prefix = "ARG HTTPX_VERSION=";
     }
     {
       pkg = katana;
-      pin = "1.8.0";
+      file = "Dockerfile";
+      prefix = "ARG KATANA_VERSION=";
     }
     {
       pkg = nuclei;
-      pin = "3.11.1";
+      file = "Dockerfile";
+      prefix = "ARG NUCLEI_VERSION=";
     }
     {
       pkg = nuclei-templates;
-      pin = "10.5.1";
+      file = "Dockerfile";
+      prefix = "ARG NUCLEI_TEMPLATES_VERSION=";
     }
     {
       pkg = sqlmap;
-      pin = "1.9.9";
+      file = "Dockerfile";
+      prefix = "ARG SQLMAP_VERSION=";
     }
     {
       pkg = subfinder;
-      pin = "2.17.0";
+      file = "Dockerfile";
+      prefix = "ARG SUBFINDER_VERSION=";
     }
     {
       pkg = python3;
-      pin = "3.12";
+      file = "Dockerfile";
+      prefix = "FROM python:";
     }
     {
       pkg = python3.pkgs.beautifulsoup4;
-      pin = "4.15.0";
+      file = "requirements-system.lock";
+      prefix = "beautifulsoup4==";
     }
     {
       pkg = python3.pkgs.colorama;
-      pin = "0.4.6";
+      file = "requirements-system.lock";
+      prefix = "colorama==";
     }
     {
       pkg = python3.pkgs.jinja2;
-      pin = "3.1.6";
+      file = "requirements-system.lock";
+      prefix = "jinja2==";
     }
     {
       pkg = python3.pkgs.lxml;
-      pin = "5.3.0";
+      file = "requirements-system.lock";
+      prefix = "lxml==";
+      older = true;
     }
     {
       pkg = python3.pkgs.pyyaml;
-      pin = "6.0.2";
+      file = "requirements-system.lock";
+      prefix = "pyyaml==";
     }
     {
       pkg = python3.pkgs.requests;
-      pin = "2.34.2";
+      file = "requirements-system.lock";
+      prefix = "requests==";
     }
     {
       pkg = python3.pkgs.tqdm;
-      pin = "4.67.1";
+      file = "requirements-system.lock";
+      prefix = "tqdm==";
     }
     {
       pkg = python3.pkgs.urllib3;
-      pin = "2.2.3";
+      file = "requirements-system.lock";
+      prefix = "urllib3==";
+      older = true;
     }
     {
       pkg = perSystem.self.bbot;
-      pin = "3.1.0";
+      file = "Dockerfile";
+      prefix = "ARG BBOT_VERSION=";
     }
     {
       pkg = python3.pkgs.meteorjson;
-      pin = "3.13.0";
+      file = "requirements-bbot-meteorjson.lock";
+      prefix = "meteorjson==";
     }
   ];
 

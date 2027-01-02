@@ -1,4 +1,4 @@
-# playwright at ARTEX's PLAYWRIGHT_VERSION pin (v0.7.3.1), from npm as ARTEX
+# playwright at ARTEX's PLAYWRIGHT_VERSION pin, from npm as ARTEX
 # installs it; bumped with the browsers by playwright-browsers/update.sh, so
 # the daily update skips it.
 {

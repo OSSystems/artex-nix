@@ -1,4 +1,3 @@
-# Tests of the egress-guard module.
 {
   pkgs,
   flake,

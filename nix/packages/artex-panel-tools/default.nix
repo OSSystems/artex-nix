@@ -1,5 +1,4 @@
-# Tools of the upstream panel image (BaaRai/ARTEX v0.7.3.1, Dockerfile: tools
-# stage, runtime apt and pip, bbot), at nixpkgs versions.
+# Grouped as the stages of upstream's Dockerfile install them.
 {
   pkgs,
   perSystem,

@@ -224,6 +224,8 @@ in
     };
 
   # Only the toolset and coreutils on PATH, so a missing tool cannot come from the build env.
+  # `pins`: packages that must not be older than the version after `prefix` in `file` of
+  # `upstream`; `older` marks the ones that nixpkgs has only in an older version, while it does.
   toolsCheck =
     pkgs:
     {
@@ -232,6 +234,7 @@ in
       commands,
       absent ? [ ],
       missingModules ? [ ],
+      upstream ? null,
       pins ? [ ],
       assertions ? [ ],
     }:
@@ -279,6 +282,24 @@ in
         printf 'FAIL %s\n' "$1"
         failed=1
       }
+      pin() {
+        local name=$1 version=$2 file=$3 prefix=$4 want=$5 line pin= relation=current
+        while IFS= read -r line; do
+          [[ $line == "$prefix"* ]] || continue
+          line=''${line#"$prefix"}
+          [[ -z $pin && $line =~ ^v?([0-9]+(\.[0-9]+)*) ]] || { fail "$file: no single version after '$prefix'"; return; }
+          pin=''${BASH_REMATCH[1]}
+        done < "$file"
+        [ -n "$pin" ] || { fail "$file: no single version after '$prefix'"; return; }
+        if [[ $version != "$pin" && $(printf '%s\n' "$version" "$pin" | sort -V | head -n 1) == "$version" ]]; then
+          relation=older
+        fi
+        if [ "$relation" = "$want" ]; then
+          echo "ok   $name $version: $relation, upstream pins $pin"
+        else
+          fail "$name $version is $relation, not $want: upstream pins $pin"
+        fi
+      }
 
       ${lib.concatMapStrings (c: ''
         check ${
@@ -290,12 +311,23 @@ in
         }
       '') allCommands}
       ${lib.concatMapStrings (
-        { pkg, pin }:
-        let
-          older = lib.versionOlder pkg.version pin;
-          relation = if older then "older" else "not older";
-        in
-        report (!older) "${pkg.pname} ${pkg.version} is ${relation} than the upstream pin ${pin}"
+        {
+          pkg,
+          file,
+          prefix,
+          older ? false,
+        }:
+        ''
+          pin ${
+            lib.escapeShellArgs [
+              pkg.pname
+              pkg.version
+              "${upstream}/${file}"
+              prefix
+              (if older then "older" else "current")
+            ]
+          }
+        ''
       ) pins}
       ${lib.concatMapStrings ({ assertion, message }: report assertion message) assertions}
       echo ${lib.escapeShellArg "license: ${lib.licenses.toSPDX tools.meta.license}"}
