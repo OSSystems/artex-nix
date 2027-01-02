@@ -7,7 +7,6 @@ if [[ ${1-} == -h || ${1-} == --help ]]; then
   echo "$usage"
   exit 0
 fi
-# As .github/update/plan.jq reads a release's version.
 release='(0|[1-9][0-9]*)(\.(0|[1-9][0-9]*)){2,3}'
 if [[ $# -ne 1 || ! $1 =~ ^v$release$ ]]; then
   echo "$usage" >&2

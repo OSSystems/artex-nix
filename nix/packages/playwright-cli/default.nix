@@ -1,5 +1,5 @@
 # @playwright/cli at ARTEX's PLAYWRIGHT_CLI_VERSION pin; bumped with
-# the browsers by playwright-browsers/update.sh, so the daily update skips it.
+# the browsers by playwright-browsers/update.sh.
 {
   pkgs,
   perSystem,
@@ -33,8 +33,6 @@ pkgs.buildNpmPackage (finalAttrs: {
     "NO_UPDATE_NOTIFIER"
     "1"
   ];
-
-  passthru.skipBulkUpdate = true;
 
   meta = {
     description = "Playwright command line for coding agents";
