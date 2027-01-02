@@ -58,14 +58,16 @@ pkgs.buildGo126Module (finalAttrs: {
     "TestExecModeAppliesWorkerPolicy"
     "TestExecModePolicyIsInheritedByDetachedChild"
     "TestExecModeRequiredEnforces"
-    # This one sets a directory's setgid bit, which Nix's build sandbox refuses.
+    # This one sets a directory's setgid bit, which Nix's build sandbox refuses. Temporary: until an
+    # ARTEX release has https://github.com/BaaRai/ARTEX/pull/2756 (merged after v0.7.3.1), which skips it here.
     "TestShareWithExecGroupSkipsSocketsAndFIFOs"
   ];
   checkPhase = ''
     runHook preCheck
     # As buildGoModule's own checkPhase does.
     export GOFLAGS=''${GOFLAGS//-trimpath/}
-    # Temporary: until this test's stub drops /usr/bin/env (not reported upstream yet).
+    # Temporary, as the next one: until an ARTEX release has https://github.com/BaaRai/ARTEX/pull/2755
+    # (merged after v0.7.3.1), which finds bash on PATH and needs no /usr/bin/env.
     substituteInPlace cmd/artex/egress_guard_export_test.go \
       --replace-fail '#!/usr/bin/env bash' "#!$(type -P bash)"
     # The wrapper's tests look for bash in Debian's directories only.

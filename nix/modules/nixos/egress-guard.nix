@@ -382,7 +382,8 @@ let
     + lib.concatMapStrings (domain: "${nftsetLine domain}\n") staticDomains
   );
 
-  # Temporary: until dnsmasq's nftset= refreshes timeouts like ipset= (not reported upstream yet).
+  # dnsmasq's nftset= does not refresh an address's timeout, as its ipset= does. Temporary: until
+  # nixpkgs has a dnsmasq release with upstream's commit 1a51218, which fixes it.
   resolver = pkgs.dnsmasq.overrideAttrs (old: {
     postPatch = (old.postPatch or "") + ''
       substituteInPlace src/nftset.c \

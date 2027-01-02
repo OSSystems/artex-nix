@@ -73,9 +73,10 @@ pkgs.bbot.overridePythonAttrs (old: {
   patches = (old.patches or [ ]) ++ [ ./no-deps-skips-core-deps.patch ];
 
   # trufflehog.py: nixpkgs' trufflehog wrapper already adds --no-update, and a repeat fails.
-  # Temporary: until nixpkgs' trufflehog accepts --no-update (not reported upstream yet).
+  # Temporary: until nixpkgs' trufflehog accepts --no-update (https://github.com/NixOS/nixpkgs/issues/597907).
   # defaults.yml: installs off by default, as with --no-deps: Nix supplies the dependencies.
-  # Temporary: until bbot lets a package set its deps.behavior default (not reported upstream yet).
+  # Temporary: until bbot lets a package set its deps.behavior default (not reported: bbot takes
+  # feature ideas on its Discord only).
   postPatch = (old.postPatch or "") + ''
     substituteInPlace bbot/modules/trufflehog.py \
       --replace-fail '"--no-update",' ""

@@ -23,8 +23,9 @@ pkgs.buildNpmPackage (finalAttrs: {
 
   # ARTEX rebuilds the agent environment from a fixed list (executorEnvNames,
   # server/execenv_unix.go, v0.7.3), so the wrapper sets these. Temporary: until
-  # ARTEX's skill passes --browser=chromium and its image sets
-  # NO_UPDATE_NOTIFIER=1 through that list (not reported upstream yet).
+  # an ARTEX release has, for the browser, https://github.com/BaaRai/ARTEX/pull/2759
+  # (merged after v0.7.3.1) and, for the update check,
+  # https://github.com/BaaRai/ARTEX/pull/2797 (open).
   makeWrapperArgs = perSystem.self.playwright-browsers.wrapperArgs ++ [
     "--set-default"
     "PLAYWRIGHT_MCP_BROWSER"

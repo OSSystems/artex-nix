@@ -35,8 +35,8 @@ flake.lib.image pkgs {
     # Upstream's Landlock policy (landlock/worker_policy.go), which the runner applies to each
     # command, lets it read and run what is in /usr, /lib and the like, not in /nix/store,
     # where every program here is. The policy names /libx32 too, which x86_64 has no use for,
-    # and follows a link there. Temporary: until ARTEX's policy can take an image's own
-    # directories (not reported upstream yet).
+    # and follows a link there. Temporary: until an ARTEX release has ARTEX_WORKER_EXEC_DIR
+    # (https://github.com/BaaRai/ARTEX/pull/2801, open) or another way to name an image's directory.
     ln -s /nix/store libx32
     cp ${artex}/bin/{artex-exec-wrap,artex-adb-relay,artex-adb-broker,artex-android-surface} usr/local/bin/
     # The adb on PATH is upstream's shim, which reaches the task's device through its proxy.
