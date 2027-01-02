@@ -17,10 +17,6 @@ in
 flake.lib.image pkgs {
   name = "artex-worker";
   packages = flake.lib.debianBase pkgs ++ [ (lib.hiPrio artex-worker-tools) ] ++ extraPackages;
-  copies = [
-    artex
-    android-tools
-  ];
   users.exec = {
     uid = 10001;
     gid = 10001;

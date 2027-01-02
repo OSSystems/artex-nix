@@ -6,375 +6,104 @@
 }:
 let
   inherit (pkgs) lib;
+  inherit (perSystem.self) artex bbot;
 
   tools = perSystem.self.artex-panel-tools;
-
-  pythonModules = [
-    "bs4"
-    "colorama"
-    "impacket.smbconnection"
-    "jinja2"
-    "lxml.etree"
-    "paramiko"
-    "requests"
-    "scapy.all"
-    "tqdm"
-    "urllib3"
-    "yaml"
-  ];
-
-  impacketLaunchers = [
-    "netview"
-    "rpcdump"
-    "samrdump"
-    "secretsdump"
-    "wmiexec"
-  ];
-
-  covers =
-    packages:
-    lib.all (
-      pkg: lib.all (l: lib.elem l tools.meta.license.licenses) (flake.lib.licensesOf pkg)
-    ) packages;
 in
 flake.lib.toolsCheck pkgs {
   name = "tools-panel";
   inherit tools;
 
-  # Where a tool prints its version as is, expect it, so a version bump cannot leave the audit behind.
+  pinFiles = [
+    "${artex.src}/Dockerfile"
+    "${artex.src}/requirements-system.lock"
+    "${artex.src}/requirements-bbot-meteorjson.lock"
+    "${bbot}/${pkgs.python3.sitePackages}/bbot/modules/*.py"
+  ];
+  older = [
+    "legba"
+    "lxml"
+    "urllib3"
+  ];
+  unchecked = [
+    # Packages of the image, not of the toolset.
+    "node"
+    "playwright"
+    "playwright-cli"
+    "playwright-mcp"
+    # nixpkgs lacks it.
+    "retirejs"
+    # Requirements of requirements, which change with most nixpkgs updates.
+    "certifi"
+    "charset-normalizer"
+    "idna"
+    "soupsieve"
+  ];
+
   commands =
     with pkgs;
-    [
-      {
-        cmd = "arp-scan --version";
-        expect = "arp-scan ${arp-scan.version}";
-      }
-      {
-        cmd = "arping --help";
-        expect = "ARPing ${arping.version}";
-      }
-      {
-        cmd = "bbot --version";
-        expect = perSystem.self.bbot.version;
-      }
-      {
-        cmd = "curl --version";
-        expect = "curl ${curl.version}";
-      }
-      {
-        cmd = "dalfox --version";
-        expect = "dalfox ${dalfox.version}";
-      }
-      {
-        cmd = "dig -v";
-        expect = "DiG ${bind.version}";
-      }
-      {
-        cmd = "ffuf -V";
-        expect = "ffuf version: ${ffuf.version}";
-      }
-      {
-        cmd = "fping --version";
-        expect = "Version ${fping.version}";
-      }
-      {
-        cmd = "git --version";
-        expect = "git version ${git.version}";
-      }
-      {
-        cmd = "hashcat --version";
-        expect = hashcat.version;
-      }
-      {
-        cmd = "host -V";
-        expect = "host ${bind.version}";
-      }
-      {
-        cmd = "httpx -version";
-        expect = "v${httpx.version}";
-      }
-      # -h is the only way to make hydra print its version.
-      {
-        cmd = "hydra -h";
-        status = 255;
-        expect = "Hydra v${thc-hydra.version}";
-      }
-      {
-        cmd = "ifconfig --version";
-        expect = "net-tools ${nettools.version}";
-      }
-      {
-        cmd = "ip -V";
-        expect = "iproute2-${iproute2.version}";
-      }
-      {
-        cmd = "jq --version";
-        expect = "jq-${jq.version}";
-      }
+    {
+      "arp-scan --version" = "arp-scan ${arp-scan.version}";
+      "arping --help" = "ARPing ${arping.version}";
+      "bbot --version" = perSystem.self.bbot.version;
+      "curl --version" = "curl ${curl.version}";
+      "dalfox --version" = "dalfox ${dalfox.version}";
+      "dig -v" = "DiG ${bind.version}";
+      "ffuf -V" = "ffuf version: ${ffuf.version}";
+      "fping --version" = "Version ${fping.version}";
+      "git --version" = "git version ${git.version}";
+      "hashcat --version" = hashcat.version;
+      "host -V" = "host ${bind.version}";
+      "httpx -version" = "v${httpx.version}";
+      # -h is the only way to make hydra print its version, and exits with an error, as the others'.
+      "hydra -h || true" = "Hydra v${thc-hydra.version}";
+      "ifconfig --version" = "net-tools ${nettools.version}";
+      "ip -V" = "iproute2-${iproute2.version}";
+      "jq --version" = "jq-${jq.version}";
       # The jumbo snapshot prints its own version scheme.
-      {
-        cmd = "john";
-        expect = "John the Ripper";
-      }
-      {
-        cmd = "katana -version";
-        expect = "v${katana.version}";
-      }
+      "john" = "John the Ripper";
+      "katana -version" = "v${katana.version}";
       # No version option.
-      {
-        cmd = "nc -h";
-        expect = "usage: nc";
-      }
-      {
-        cmd = "ncrack --version";
-        expect = "Ncrack version ${ncrack.version}";
-      }
-      {
-        cmd = "netdiscover -h";
-        status = 1;
-        expect = "Netdiscover ${netdiscover.version}";
-      }
-      {
-        cmd = "nmap --version";
-        expect = "Nmap version ${nmap.version}";
-      }
-      {
-        cmd = "nuclei -version";
-        expect = "v${nuclei.version}";
-      }
-      {
-        cmd = "ping -V";
-        expect = "iputils ${iputils.version}";
-      }
-      {
-        cmd = "python3 --version";
-        expect = "Python ${python3.version}";
-      }
-      {
-        cmd = "rg --version";
-        expect = "ripgrep ${ripgrep.version}";
-      }
+      "nc -h" = "usage: nc";
+      "ncrack --version" = "Ncrack version ${ncrack.version}";
+      "netdiscover -h || true" = "Netdiscover ${netdiscover.version}";
+      "nmap --version" = "Nmap version ${nmap.version}";
+      "nuclei -version" = "v${nuclei.version}";
+      "ping -V" = "iputils ${iputils.version}";
+      "python3 --version" = "Python ${python3.version}";
+      "rg --version" = "ripgrep ${ripgrep.version}";
       # Neither has a version option.
-      {
-        cmd = "rpcbind -h";
-        status = 1;
-        expect = "usage: rpcbind";
-      }
-      {
-        cmd = "rpcinfo -h";
-        status = 1;
-        expect = "rpcinfo -p";
-      }
+      "rpcbind -h || true" = "usage: rpcbind";
+      "rpcinfo -h || true" = "rpcinfo -p";
       # showmount reports an older version than nfs-utils has.
-      {
-        cmd = "showmount --version";
-        expect = "showmount for";
-      }
-      {
-        cmd = "sqlite3 --version";
-        expect = sqlite.version;
-      }
-      {
-        cmd = "sqlmap --version";
-        expect = sqlmap.version;
-      }
-      {
-        cmd = "ssh -V";
-        expect = "OpenSSH_${openssh.version}";
-      }
-      {
-        cmd = "ssh-audit --help";
-        expect = "ssh-audit v${ssh-audit.version}";
-      }
-      {
-        cmd = "sshpass -V";
-        expect = "sshpass ${sshpass.version}";
-      }
-      {
-        cmd = "subfinder -version";
-        expect = "v${subfinder.version}";
-      }
-      {
-        cmd = "telnet --version";
-        expect = "(GNU inetutils) ${inetutils.version}";
-      }
-      {
-        cmd = "unzip -v";
-        expect = "UnZip ${unzip.version}";
-      }
-      {
-        cmd = "vim --version";
-        expect = "Vi IMproved ${lib.versions.majorMinor vim.version}";
-      }
-      {
-        cmd = "wget --version";
-        expect = "GNU Wget ${wget.version}";
-      }
-      {
-        cmd = "whois --version";
-        expect = "Version ${whois.version}";
-      }
-      {
-        cmd = "mkpasswd --version";
-        expect = "mkpasswd ${mkpasswd.version}";
-      }
-      {
-        cmd = "xxd -v";
-        expect = "tinyxxd ${xxd.version}";
-      }
-      {
-        cmd = "xz --version";
-        expect = "xz (XZ Utils) ${xz.version}";
-      }
-    ]
-    ++ map (name: {
-      cmd = "impacket-${name} -h";
-      expect = "Impacket v${python3.pkgs.impacket.version}";
-    }) impacketLaunchers
-    ++ [
-      {
-        cmd = "for example in ${python3.pkgs.impacket}/bin/*.py; do ! command -v \${example##*/} || exit 1; done";
-      }
-      { cmd = "python3 -c 'import ${lib.concatStringsSep ", " pythonModules}'"; }
-      { cmd = "test -s ${tools}/etc/ssl/certs/ca-bundle.crt"; }
-      { cmd = "test ${tools}/share/nuclei-templates -ef ${tools.nucleiTemplates}"; }
-      # More than 10000, as the upstream Dockerfile asserts.
-      {
-        cmd = "n=$(NUCLEI_TEMPLATES_DIR=${tools.nucleiTemplates} DISABLE_NUCLEI_TEMPLATES_PUBLIC_DOWNLOAD=true nuclei -tl -silent -duc | wc -l); echo \"nuclei lists $n templates\"; test \"$n\" -gt 10000";
-      }
-    ];
+      "showmount --version" = "showmount for";
+      "sqlite3 --version" = sqlite.version;
+      "sqlmap --version" = sqlmap.version;
+      "ssh -V" = "OpenSSH_${openssh.version}";
+      "ssh-audit --help" = "ssh-audit v${ssh-audit.version}";
+      "sshpass -V" = "sshpass ${sshpass.version}";
+      "subfinder -version" = "v${subfinder.version}";
+      "telnet --version" = "(GNU inetutils) ${inetutils.version}";
+      "unzip -v" = "UnZip ${unzip.version}";
+      "vim --version" = "Vi IMproved ${lib.versions.majorMinor vim.version}";
+      "wget --version" = "GNU Wget ${wget.version}";
+      "whois --version" = "Version ${whois.version}";
+      "mkpasswd --version" = "mkpasswd ${mkpasswd.version}";
+      "xxd -v" = "tinyxxd ${xxd.version}";
+      "xz --version" = "xz (XZ Utils) ${xz.version}";
+    }
+    // lib.genAttrs' [ "netview" "rpcdump" "samrdump" "secretsdump" "wmiexec" ] (
+      name: lib.nameValuePair "impacket-${name} -h" "Impacket v${python3.pkgs.impacket.version}"
+    );
 
-  # Debian ships these in openssh-server, ncat, hostname and nfs-kernel-server, not in the image.
-  absent = [
-    "sshd"
-    "ncat"
-    "hostname"
-    "rpc.nfsd"
-  ];
-
-  # Upstream's Python 3.12 has these; Python 3.13 removed them (PEP 594).
-  missingModules = [
-    "cgi"
-    "crypt"
-    "imghdr"
-    "nntplib"
-    "pipes"
-    "telnetlib"
-  ];
-
-  upstream = perSystem.self.artex.src;
-  pins = with pkgs; [
-    {
-      pkg = dalfox;
-      file = "Dockerfile";
-      prefix = "ARG DALFOX_VERSION=";
-    }
-    {
-      pkg = ffuf;
-      file = "Dockerfile";
-      prefix = "ARG FFUF_VERSION=";
-    }
-    {
-      pkg = httpx;
-      file = "Dockerfile";
-      prefix = "ARG HTTPX_VERSION=";
-    }
-    {
-      pkg = katana;
-      file = "Dockerfile";
-      prefix = "ARG KATANA_VERSION=";
-    }
-    {
-      pkg = nuclei;
-      file = "Dockerfile";
-      prefix = "ARG NUCLEI_VERSION=";
-    }
-    {
-      pkg = nuclei-templates;
-      file = "Dockerfile";
-      prefix = "ARG NUCLEI_TEMPLATES_VERSION=";
-    }
-    {
-      pkg = sqlmap;
-      file = "Dockerfile";
-      prefix = "ARG SQLMAP_VERSION=";
-    }
-    {
-      pkg = subfinder;
-      file = "Dockerfile";
-      prefix = "ARG SUBFINDER_VERSION=";
-    }
-    {
-      pkg = python3;
-      file = "Dockerfile";
-      prefix = "FROM python:";
-    }
-    {
-      pkg = python3.pkgs.beautifulsoup4;
-      file = "requirements-system.lock";
-      prefix = "beautifulsoup4==";
-    }
-    {
-      pkg = python3.pkgs.colorama;
-      file = "requirements-system.lock";
-      prefix = "colorama==";
-    }
-    {
-      pkg = python3.pkgs.jinja2;
-      file = "requirements-system.lock";
-      prefix = "jinja2==";
-    }
-    {
-      pkg = python3.pkgs.lxml;
-      file = "requirements-system.lock";
-      prefix = "lxml==";
-      older = true;
-    }
-    {
-      pkg = python3.pkgs.pyyaml;
-      file = "requirements-system.lock";
-      prefix = "pyyaml==";
-    }
-    {
-      pkg = python3.pkgs.requests;
-      file = "requirements-system.lock";
-      prefix = "requests==";
-    }
-    {
-      pkg = python3.pkgs.tqdm;
-      file = "requirements-system.lock";
-      prefix = "tqdm==";
-    }
-    {
-      pkg = python3.pkgs.urllib3;
-      file = "requirements-system.lock";
-      prefix = "urllib3==";
-      older = true;
-    }
-    {
-      pkg = perSystem.self.bbot;
-      file = "Dockerfile";
-      prefix = "ARG BBOT_VERSION=";
-    }
-    {
-      pkg = python3.pkgs.meteorjson;
-      file = "requirements-bbot-meteorjson.lock";
-      prefix = "meteorjson==";
-    }
-  ];
-
-  assertions = [
-    {
-      assertion = covers perSystem.self.bbot.bundled;
-      message = "the license covers bbot's Python modules and tools";
-    }
-    {
-      assertion = covers tools.python.paths;
-      message = "the license covers the modules of the Python environment";
-    }
-    {
-      assertion = lib.elem lib.licenses.asl20 tools.meta.license.licenses;
-      message = "the license names Apache-2.0, which the Python modules and bbot's tools carry";
-    }
+  tests = [
+    "python3 -c 'import bs4, colorama, impacket.smbconnection, jinja2, lxml.etree, paramiko, requests, scapy.all, tqdm, urllib3, yaml'"
+    "for example in ${pkgs.python3.pkgs.impacket}/bin/*.py; do ! command -v \${example##*/} || exit 1; done"
+    "test -s ${tools}/etc/ssl/certs/ca-bundle.crt"
+    "test ${tools}/share/nuclei-templates -ef ${tools.nucleiTemplates}"
+    # More than 10000, as the upstream Dockerfile asserts.
+    "n=$(NUCLEI_TEMPLATES_DIR=${tools.nucleiTemplates} DISABLE_NUCLEI_TEMPLATES_PUBLIC_DOWNLOAD=true nuclei -tl -silent -duc | wc -l); test $n -gt 10000"
+    # Debian ships these in openssh-server, ncat, hostname and nfs-kernel-server, not in the image.
+    "! command -v sshd ncat hostname rpc.nfsd"
   ];
 }

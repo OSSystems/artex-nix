@@ -82,9 +82,32 @@ pkgs.bbot.overridePythonAttrs (old: {
       --replace-fail '"--no-update",' ""
     substituteInPlace bbot/defaults.yml \
       --replace-fail "behavior: abort_on_failure" "behavior: disable"
+    # The modules' requirements become the wheel's own, for pythonRuntimeDepsCheckHook.
+    HOME=$TMPDIR python - <<'EOF'
+    from json import dumps
+    from pathlib import Path
+    from bbot.core.modules import MODULE_LOADER
+
+    # nixpkgs lacks kreuzberg.
+    modules = [m for name, m in MODULE_LOADER.preloaded().items() if name != "kreuzberg"]
+    requirements = sorted({r for m in modules for r in m["deps"]["pip"]})
+    project = Path("pyproject.toml")
+    text = project.read_text()
+    assert text.count("\ndependencies = [") == 1
+    project.write_text(text.replace("\ndependencies = [", "\ndependencies = [" + "".join(dumps(r) + "," for r in requirements)))
+    EOF
   '';
 
   inherit dependencies;
+  nativeBuildInputs = (old.nativeBuildInputs or [ ]) ++ dependencies;
+
+  # Newer than their modules declare, with the calls that the modules make.
+  pythonRelaxDeps = old.pythonRelaxDeps ++ [
+    "aio-pika"
+    "aiokafka"
+    "markdown"
+    "wafw00f"
+  ];
 
   # bbot's modules run these tools by name from PATH.
   makeWrapperArgs = (old.makeWrapperArgs or [ ]) ++ [
@@ -94,7 +117,7 @@ pkgs.bbot.overridePythonAttrs (old: {
     (lib.makeBinPath moduleTools)
   ];
 
-  # For the license of an env that links bbot (flake.lib.licenseOf).
+  # For the check of the versions that upstream pins.
   passthru = (old.passthru or { }) // {
     bundled = python3Packages.requiredPythonModules dependencies ++ moduleTools;
   };

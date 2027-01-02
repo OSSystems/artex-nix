@@ -10,7 +10,6 @@ in
 flake.lib.image pkgs {
   name = "artex-egress-proxy";
   packages = [ ];
-  copies = [ artex ];
   users.exec = {
     uid = 10001;
     gid = 10001;
