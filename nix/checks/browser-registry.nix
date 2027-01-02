@@ -11,10 +11,6 @@ let
   browsersJson = ../packages/playwright-browsers/browsers.json;
   pinsJq = ../packages/playwright-browsers/pins.jq;
 
-  bulkUpdated = lib.filter (package: !(package.skipBulkUpdate or false)) (
-    [ playwright-browsers ] ++ packages
-  );
-
   # Preloaded by a wrapper's node, it exits before the wrapped program runs.
   probe = pkgs.writeText "probe.js" ''
     console.log(process.env.PLAYWRIGHT_BROWSERS_PATH ?? "unset");
@@ -132,8 +128,6 @@ let
     "https://c.example/ffmpeg.zip"
   ];
 in
-assert lib.assertMsg (bulkUpdated == [ ])
-  "${toString (map lib.getName bulkUpdated)}: missing passthru.skipBulkUpdate, the marker the update workflow filters on to keep ARTEX's pins";
 pkgs.runCommand "browser-registry"
   {
     nativeBuildInputs = with pkgs; [

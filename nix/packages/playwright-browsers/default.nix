@@ -1,6 +1,6 @@
 # The builds `playwright install chromium` downloads, in one
 # PLAYWRIGHT_BROWSERS_PATH for every playwright-core copy in the `pins`
-# packages. update.sh regenerates browsers.json, so the daily update skips this.
+# packages. update.sh regenerates browsers.json.
 { pkgs, pname, ... }:
 let
   inherit (pkgs) lib;
@@ -155,7 +155,6 @@ in
           "PLAYWRIGHT_BROWSERS_PATH"
           "${finalAttrs.finalPackage}"
         ];
-        skipBulkUpdate = true;
         updateScript = pkgs.writeShellApplication {
           name = "playwright-browsers-update";
           runtimeInputs = with pkgs; [

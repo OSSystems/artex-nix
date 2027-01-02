@@ -1,6 +1,5 @@
 # playwright at ARTEX's PLAYWRIGHT_VERSION pin, from npm as ARTEX
-# installs it; bumped with the browsers by playwright-browsers/update.sh, so
-# the daily update skips it.
+# installs it; bumped with the browsers by playwright-browsers/update.sh.
 {
   pkgs,
   perSystem,
@@ -26,8 +25,6 @@ pkgs.buildNpmPackage (finalAttrs: {
   dontNpmBuild = true;
 
   makeWrapperArgs = perSystem.self.playwright-browsers.wrapperArgs;
-
-  passthru.skipBulkUpdate = true;
 
   meta = {
     description = "Framework for web testing and automation";
