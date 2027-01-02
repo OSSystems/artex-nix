@@ -4,9 +4,7 @@
 { pkgs, perSystem, ... }:
 let
   inherit (pkgs) lib;
-  inherit (perSystem.self) playwright-browsers;
-
-  packages = map (name: perSystem.self.${name}) (lib.attrNames playwright-browsers.pins);
+  inherit (perSystem.self) playwright playwright-browsers;
 
   title = "artex-nix browser check";
   url = "http://localhost/";
@@ -113,13 +111,14 @@ pkgs.testers.runNixOSTest {
     virtualisation.memorySize = 2048;
     virtualisation.cores = 2;
 
-    environment.systemPackages =
-      packages
-      ++ (with pkgs; [
-        gowitness
-        nodejs
-        sqlite
-      ]);
+    environment.systemPackages = [
+      playwright
+    ]
+    ++ (with pkgs; [
+      gowitness
+      nodejs
+      sqlite
+    ]);
     environment.variables.PLAYWRIGHT_BROWSERS_PATH = "${playwright-browsers}";
 
     services.nginx = {
@@ -143,9 +142,9 @@ pkgs.testers.runNixOSTest {
 
     with subtest("each copy of playwright-core launches the Chromium builds it expects"):
         cores = machine.succeed(
-            "find ${lib.escapeShellArgs packages} -type d -path '*/node_modules/playwright-core'"
+            "find ${playwright} -type d -path '*/node_modules/playwright-core'"
         ).split()
-        assert len(cores) >= ${toString (builtins.length packages)}, cores
+        assert cores
         for core in cores:
             output = run(f"node ${launch} {core} ${url}")
             print(f"{core}:\n{output}", end="")
@@ -172,10 +171,15 @@ pkgs.testers.runNixOSTest {
         assert "${title}" in output, output
         run("playwright-cli close")
 
-    with subtest("gowitness, run as bbot runs it, screenshots with headlessShellExecutable"):
+    with subtest("without PLAYWRIGHT_BROWSERS_PATH"):
+        output = run("env -u PLAYWRIGHT_BROWSERS_PATH node ${mcpClient} ${url} playwright-mcp --headless --browser chromium")
+        assert "Page Title: ${title}" in output, output
+
+    with subtest("gowitness, run as bbot runs it, takes a screenshot"):
+        # The headless shell: with Chromium, its first screenshot in a fresh VM often timed out.
         # bbot/modules/gowitness.py: setup() refuses a chrome_path whose
         # --version fails, then construct_command() with the module defaults.
-        chrome = "${playwright-browsers.headlessShellExecutable}"
+        chrome = machine.succeed("ls ${playwright-browsers}/chromium_headless_shell-*/*/chrome-headless-shell").split()[-1]
         run(f"{chrome} --version", user="bbot")
         threads = min(20, 2 * int(run("nproc", user="bbot")))
         command = [

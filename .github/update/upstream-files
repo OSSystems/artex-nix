@@ -8,6 +8,7 @@ db/browser_mcp.go
 db/db.go
 docker-compose.egress.yml
 docker-compose.yml
+docker/playwright
 egress-guard
 landlock/worker_policy.go
 sandbox/docker.go
