@@ -152,6 +152,46 @@ let
       expect = update "0.10.0";
     }
     {
+      name = "a hotfix release, with a fourth part";
+      input = input {
+        packages = [ (artex "0.7.3") ];
+        releases = map release [
+          "v0.7.3.1"
+          "v0.7.3"
+        ];
+      };
+      expect = update "0.7.3.1" // {
+        warnings = [ ];
+        errors = [ ];
+      };
+    }
+    {
+      name = "the release after a hotfix";
+      input = input {
+        packages = [ (artex "0.7.3.1") ];
+        releases = map release [
+          "v0.7.4"
+          "v0.7.3.1"
+        ];
+      };
+      expect = update "0.7.4" // {
+        errors = [ ];
+      };
+    }
+    {
+      name = "the base has the hotfix";
+      input = input {
+        packages = [ (artex "0.7.3.1") ];
+        releases = map release [
+          "v0.7.3.1"
+          "v0.7.3"
+        ];
+      };
+      expect = nothing // {
+        errors = [ ];
+      };
+    }
+    {
       name = "the base has the newest release";
       input = input { releases = map release [ "v0.7.2" ]; };
       expect = nothing // {
@@ -345,13 +385,15 @@ let
       };
     }
     {
-      name = "tags with a suffix, two parts, no v or a leading zero are not releases";
+      name = "tags with a suffix, two or five parts, no v or a leading zero are not releases";
       input = input {
         releases = map release [
           "v0.8.0-rc.1"
           "v0.07.9"
           "v0.8"
+          "v0.8.0.1.1"
           "v1.02.3"
+          "v0.8.0.01"
           "0.9.0"
           "v0.7.3"
         ];

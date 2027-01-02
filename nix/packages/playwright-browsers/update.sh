@@ -7,8 +7,8 @@ if [[ ${1-} == -h || ${1-} == --help ]]; then
   echo "$usage"
   exit 0
 fi
-# MAJOR.MINOR.PATCH, as ARTEX's server/playwright_pins_test.go (v0.7.3) parses it.
-release='(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)'
+# As .github/update/plan.jq reads a release's version.
+release='(0|[1-9][0-9]*)(\.(0|[1-9][0-9]*)){2,3}'
 if [[ $# -ne 1 || ! $1 =~ ^v$release$ ]]; then
   echo "$usage" >&2
   exit 2
