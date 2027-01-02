@@ -120,12 +120,16 @@ jobs:
           jq -r '"action=\(.action)", "title=\(.title // "")", "artex-tag=\(.artexTag // "")",
             "errors=\(if .errors == [] then "" else .errors | tojson end)"' "$RUNNER_TEMP/plan.json" >>"$GITHUB_OUTPUT"
 
+      - name: Keep the ARTEX source in use, to compare
+        if: steps.plan.outputs.artex-tag != ''
+        run: nix build --no-link --print-out-paths .#artex.src >"$RUNNER_TEMP/old-source"
+
       - name: Bump the packages
         if: steps.plan.outputs.action == 'update'
         run: |
           bumps=$(jq -r '.bumps[] | "\(.attr) \(.version)"' "$RUNNER_TEMP/plan.json")
           # An explicit version: with --version=stable, nix-update also rewrites
-          # the old tag in the comments that record upstream facts at that tag.
+          # the old tag where a comment or a test means that release.
           while read -r attr version; do
             nix run "$NIX_UPDATE" -- --flake --version="$version" "$attr" </dev/null
           done <<<"$bumps"
@@ -154,19 +158,24 @@ jobs:
             nix eval --raw ".#$attr.meta" --apply 'meta: meta.changelog or ""'
             echo
           done <<<"$attrs")
-          # update-plan.nix's fixtures use ARTEX tags.
-          cites=
+          review=
           if [[ -n $ARTEX_TAG ]]; then
             old=v$(jq -r .artex "$RUNNER_TEMP/before.json")
-            cites=$(echo "Files that cite ARTEX $old, to check against $ARTEX_TAG:"
-              { git grep -c -F "$old" -- nix ':(exclude)nix/checks/update-plan.nix' || true; } | sed -E 's/^/- /; s/:([0-9]+)$/ (\1)/')
+            new_source=$(nix build --no-link --print-out-paths .#artex.src)
+            changed=$(bash .github/update/upstream-changes.sh "$(<"$RUNNER_TEMP/old-source")" "$new_source" <.github/update/upstream-files)
+            compare=https://github.com/BaaRai/ARTEX/compare/$old...$ARTEX_TAG
+            if [[ -n $changed ]]; then
+              review="ARTEX files that this flake follows, [changed since $old]($compare). Review them:"$'\n'"$changed"
+            else
+              review="No ARTEX file in \`.github/update/upstream-files\` [changed since $old]($compare)."
+            fi
           fi
           {
             echo "message<<EOF_MESSAGE"
             printf '%s\n\n' "$TITLE" "$changes" "$links" | cat -s
             echo "EOF_MESSAGE"
             echo "body<<EOF_BODY"
-            printf '%s\n\n' "$changes" "$links" "$cites" \
+            printf '%s\n\n' "$changes" "$links" "$review" \
               "Closing this pull request without merging skips this update. Once someone else pushes to its branch, later runs leave it alone while it is open." |
               cat -s
             echo "EOF_BODY"

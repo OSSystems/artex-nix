@@ -75,5 +75,6 @@ flake.lib.image pkgs {
       "org.opencontainers.image.version" = artex.version;
     };
   };
+  passthru = { inherit pycachePrefix; };
   meta.description = "ARTEX per-task worker image";
 }

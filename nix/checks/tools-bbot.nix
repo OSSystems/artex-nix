@@ -401,17 +401,8 @@ let
       - ${nixdeps}
   '';
 
-  # Upstream's image test (Dockerfile, v0.7.3.1), less gowitness and retirejs,
-  # which need Chromium and network access.
-  upstreamModules = [
-    "lightfuzz"
-    "paramminer_getparams"
-    "sslcert"
-    "wafw00f"
-  ];
-
-  # Plus the modules with dependencies whose setup works offline.
-  dryRunModules = upstreamModules ++ [
+  # Not in upstream's image test: modules with dependencies whose setup works offline.
+  offlineModules = [
     "baddns"
     "badsecrets"
     "fingerprintx"
@@ -437,7 +428,13 @@ pkgs.testers.runNixOSTest {
   };
 
   testScript = ''
+    import re
     import shlex
+
+    with open("${perSystem.self.artex.src}/Dockerfile") as dockerfile:
+        (image_test,) = set(re.findall(r"bbot --dry-run .* -m (\S+)", dockerfile.read()))
+    # gowitness needs Chromium, and retirejs network access.
+    image_modules = ",".join(m for m in image_test.split(",") if m not in ("gowitness", "retirejs"))
 
     machine.wait_for_unit("multi-user.target")
 
@@ -462,12 +459,12 @@ pkgs.testers.runNixOSTest {
             "skill",
             "-p", "${preset}",
             "-t", "example.com",
-            "-m", "nixdeps,${lib.concatStringsSep "," dryRunModules}",
+            "-m", f"nixdeps,{image_modules},${lib.concatStringsSep "," offlineModules}",
             "-om", "json,txt", "-o", "bbot-output", "-n", "skill", "-y", "--no-deps",
         )
         assert "[SUCC] nixdeps: module dependencies present" in output
 
     with subtest("without --no-deps, as upstream's image test runs bbot"):
-        bbot("default", "-t", "example.com", "-m", "${lib.concatStringsSep "," upstreamModules}")
+        bbot("default", "-t", "example.com", "-m", image_modules)
   '';
 }

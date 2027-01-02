@@ -124,20 +124,28 @@ flake.lib.toolsCheck pkgs {
     "telnetlib"
   ];
 
-  # What Dockerfile.worker (v0.7.3.1) pins, but for adb: platform-tools 37.0.3, and nixpkgs has
-  # android-tools 37.0.1.
+  upstream = perSystem.self.artex.src;
   pins = with pkgs; [
     {
       pkg = ffuf;
-      pin = "2.3.0";
+      file = "Dockerfile.worker";
+      prefix = "ARG FFUF_VERSION=";
     }
     {
       pkg = python3.pkgs.frida-python;
-      pin = "17.23.2";
+      file = "Dockerfile.worker";
+      prefix = "ARG FRIDA_VERSION=";
     }
     {
       pkg = frida-tools;
-      pin = "14.11.0";
+      file = "Dockerfile.worker";
+      prefix = "ARG FRIDA_TOOLS_VERSION=";
+    }
+    {
+      pkg = android-tools;
+      file = "Dockerfile.worker";
+      prefix = "ARG ANDROID_PLATFORM_TOOLS_VERSION=";
+      older = true;
     }
   ];
 
