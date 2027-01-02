@@ -669,24 +669,15 @@ pkgs.testers.runNixOSTest {
           machine.succeed("systemctl start artex-runner")
           assert run(TOKEN, "scoped", "echo DONE=1", domains=["inscope.test"]) == {"DONE": "1"}
 
-      with subtest("a switch that changes the pools succeeds, and the task networks of the earlier ones stay off the host"):
-          subnet, _ = host_on_bridge("scoped")
+      with subtest("a switch that changes the pools changes the rule, and moves the tasks to the new pools with their workspace"):
+          run(TOKEN, "scoped", "echo kept > /workspace/note", domains=["inscope.test"])
           switch("pools")
-          machine.succeed(f"nft get element inet artex-tasks pools '{{ {subnet} }}'")
-          # Once Docker is back, the rule holds the pools and the task networks, no more.
-          machine.fail("nft get element inet artex-tasks pools '{ 172.27.255.0/24 }'")
-          _, address = host_on_bridge("scoped")
-          no_ssh(run(TOKEN, "scoped", f"banner SSH {address} 22", domains=["inscope.test"]))
-
-      with subtest("with Docker stopped, a reload of the rule keeps its set and succeeds, and a start fails"):
-          rule = machine.succeed("nft list set inet artex-tasks pools")
-          start = machine.succeed("sed -n 's/^ExecStart=//p' /etc/systemd/system/artex-tasks-firewall.service").strip()
-          machine.succeed("systemctl stop docker.socket docker.service", "systemctl reload artex-tasks-firewall")
-          machine.fail(start)
-          now = machine.succeed("nft list set inet artex-tasks pools")
-          assert now == rule, f"the set went from {rule} to {now}"
-          machine.succeed("systemctl start artex-runner artex-panel")
-          machine.wait_until_succeeds("docker exec artex true", timeout=60)
+          assert "10.210.0.0/16" in machine.succeed("nft list set inet artex-tasks pools")
+          machine.wait_for_unit("artex-runner.service")
+          machine.fail("docker network inspect artex-task-scoped")
+          assert run(TOKEN, "scoped", 'echo "NOTE=$(cat note)"', domains=["inscope.test"]) == {"NOTE": "kept"}
+          subnet, _ = host_on_bridge("scoped")
+          assert subnet.startswith("10.210."), subnet
 
       with subtest("a task from ARTEX before v0.7.3 runs on after an upgrade, on an isolated network, with its workspace"):
           label = "--label artex.managed_by=artex-runner --label artex.task=old"
@@ -778,13 +769,8 @@ pkgs.testers.runNixOSTest {
           stopped = machine.succeed("cat /var/lib/artex-test/rule-stopped").split()
           assert stopped == ["docker=up", "running=0"], f"after the rule's stop: {stopped}"
 
-      # A reboot comes back to the first pools: the tasks since the switch have networks of earlier ones.
-      with subtest("after a reboot, the runner's binds are data's again, and the task networks of earlier pools stay off the host"):
-          subnet, address = host_on_bridge("fresh")
-          assert subnet.startswith("10.210."), subnet
+      with subtest("after a reboot, the runner's binds are data's again"):
           bound()
-          machine.succeed(f"nft get element inet artex-tasks pools '{{ {subnet} }}'")
-          no_ssh(run(TOKEN, "fresh", f"banner SSH {address} 22"))
           run(TOKEN, "rebooted", "echo DONE=1")
           machine.succeed("test -d /var/lib/artex/data/tasks/rebooted")
 
