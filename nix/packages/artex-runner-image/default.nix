@@ -16,7 +16,6 @@ flake.lib.image pkgs {
     dash
     (flake.lib.debianAlternatives pkgs { sh = lib.getExe dash; })
   ];
-  copies = [ artex ];
   extraCommands = ''
     mkdir -p usr/local/bin
     cp ${artex}/bin/artex-runner usr/local/bin/

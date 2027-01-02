@@ -12,10 +12,6 @@ let
   inherit (flake.lib) imageRef;
   inherit (perSystem.self)
     artex
-    artex-egress-proxy-image
-    artex-panel-image
-    artex-runner-image
-    artex-worker-image
     ;
 
   # Written into an environment file at run time: no build may contain it.
@@ -56,10 +52,6 @@ let
     address:
     lib.any (lib.hasPrefix "services.artex.bindAddress")
       (evalWith [ { services.artex.bindAddress = address; } ]).warnings;
-
-  hasLicenses =
-    image: licenses:
-    lib.all (license: lib.licenses.containsLicenses [ license ] image.meta.license) licenses;
 
   inStore = "${pkgs.writeText "artex-secret" "secret"}";
   external.services.artex.database.createLocally = false;
@@ -299,20 +291,6 @@ let
         "127.0.0.1"
         "::1"
       ];
-    "the images' licenses count the CA bundle, and the runner's dash" =
-      lib.all (image: hasLicenses image [ lib.licenses.mpl20 ]) [
-        artex-egress-proxy-image
-        artex-panel-image
-        artex-runner-image
-        artex-worker-image
-      ]
-      && hasLicenses artex-runner-image (
-        with lib.licenses;
-        [
-          bsd3
-          gpl2Plus
-        ]
-      );
     "secret files in the Nix store are refused" =
       lib.all
         (

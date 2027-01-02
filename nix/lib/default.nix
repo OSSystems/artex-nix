@@ -1,23 +1,6 @@
 # Helpers for this flake's packages and checks, exposed as flake.lib; not a stable interface.
 { ... }:
 let
-  licensesOf =
-    pkg:
-    let
-      license = pkg.meta.license or [ ];
-    in
-    if builtins.isList license then license else [ license ];
-
-  # Counts what packages carry too: a Python env's modules (`paths`) and
-  # passthru.bundled. Libraries that programs link are not counted.
-  licenseOf =
-    pkgs: packages:
-    let
-      inherit (pkgs) lib;
-      contents = pkg: [ pkg ] ++ pkg.paths or [ ] ++ pkg.bundled or [ ];
-    in
-    lib.licenses.AND (lib.unique (lib.concatMap licensesOf (lib.concatMap contents packages)));
-
   programsOf =
     pkgs: name: pkg: programs:
     pkgs.runCommand "${name}-${pkg.version}"
@@ -53,7 +36,7 @@ let
     );
 in
 {
-  inherit licensesOf debianAlternatives;
+  inherit debianAlternatives;
 
   imageRef = image: "${image.imageName}:${image.imageTag}";
 
@@ -218,120 +201,93 @@ in
       };
       meta = {
         inherit description;
-        license = licenseOf pkgs packages;
         platforms = pkgs.lib.platforms.linux;
       };
     };
 
-  # Only the toolset and coreutils on PATH, so a missing tool cannot come from the build env.
-  # `pins`: packages that must not be older than the version after `prefix` in `file` of
-  # `upstream`; `older` marks the ones that nixpkgs has only in an older version, while it does.
+  # Runs `commands`, each with text that it must print, and `tests`, with only the toolset and
+  # coreutils on PATH. No version that `pinFiles` pin may be newer than the package here, but for
+  # those in `older`, while they are, and in `unchecked`. `aliases` has the packages that upstream
+  # names otherwise.
   toolsCheck =
     pkgs:
     {
       name,
       tools,
       commands,
-      absent ? [ ],
-      missingModules ? [ ],
-      upstream ? null,
-      pins ? [ ],
-      assertions ? [ ],
+      tests,
+      pinFiles,
+      older ? [ ],
+      unchecked ? [ ],
+      aliases ? { },
     }:
     let
       inherit (pkgs) lib;
-      allCommands =
-        commands
-        ++ map (program: { cmd = "! command -v ${lib.escapeShellArg program}"; }) absent
-        ++ map (module: {
-          cmd = "python3 -c 'import ${module}'";
-          status = 1;
-          expect = "No module named '${module}'";
-        }) missingModules;
-      report =
-        ok: message:
-        if ok then
-          ''
-            echo ${lib.escapeShellArg "ok   ${message}"}
-          ''
-        else
-          ''
-            fail ${lib.escapeShellArg message}
-          '';
+      versions =
+        lib.concatMapStrings (p: "${lib.getName p} ${lib.getVersion p}\n") (
+          lib.concatMap (p: [ p ] ++ p.paths or [ ] ++ p.bundled or [ ]) tools.packages
+        )
+        + lib.concatStrings (lib.mapAttrsToList (name: p: "${name} ${p.version}\n") aliases);
     in
-    pkgs.runCommand name { } ''
-      export HOME=$TMPDIR/home LANG=C
-      mkdir -p "$HOME"
-      export PATH=${tools}/bin:${tools}/sbin:${pkgs.coreutils}/bin
-
+    pkgs.runCommand name { inherit versions; } ''
       failed=0
-      check() {
-        local cmd=$1 expect=$2 status=''${3:-0} out rc=0
-        out=$("$BASH" -c "$cmd" 2>&1 </dev/null) || rc=$?
-        if [ "$rc" != "$status" ]; then
-          printf 'FAIL %s: exit status %s, not %s\n%s\n' "$cmd" "$rc" "$status" "$out"
-          failed=1
-        elif [[ $out != *"$expect"* ]]; then
-          printf 'FAIL %s: no "%s" in the output\n%s\n' "$cmd" "$expect" "$out"
-          failed=1
-        else
-          printf 'ok   %s: %s\n' "$cmd" "''${expect:-''${out##*$'\n'}}"
-        fi
-      }
       fail() {
-        printf 'FAIL %s\n' "$1"
+        echo "FAIL $*"
         failed=1
       }
-      pin() {
-        local name=$1 version=$2 file=$3 prefix=$4 want=$5 line pin= relation=current
-        while IFS= read -r line; do
-          [[ $line == "$prefix"* ]] || continue
-          line=''${line#"$prefix"}
-          [[ -z $pin && $line =~ ^v?([0-9]+(\.[0-9]+)*) ]] || { fail "$file: no single version after '$prefix'"; return; }
-          pin=''${BASH_REMATCH[1]}
-        done < "$file"
-        [ -n "$pin" ] || { fail "$file: no single version after '$prefix'"; return; }
-        if [[ $version != "$pin" && $(printf '%s\n' "$version" "$pin" | sort -V | head -n 1) == "$version" ]]; then
+
+      # ARG NAME_VERSION=v1, FROM python:3, name==1, and a bbot module's version option.
+      sed -nE \
+        -e 's/^ARG (\w+)_VERSION=v?([0-9.]+)$/\L\1 \2/p' \
+        -e 's/^FROM python:([0-9.]+).*/python3 \1/p' \
+        -e 's/^([a-z0-9-]+)==([0-9.]+) .*/\1 \2/p' \
+        -e '/^ +version: VersionStr = Field\("([^"]+)".*/{s//\1/;F;p}' \
+        ${toString pinFiles} | sed -E '/^\//{N;s|.*/(\w+)\.py\n|\1 |};:a;s/^(\S*)_/\1-/;ta' | sort -u >pins
+      while read -r name pin; do
+        version=$(awk -v name="$name" '$1 == name { print $2; exit }' <<<"$versions")
+        if [[ -z $version ]]; then
+          relation=missing
+        elif [[ $(printf '%s\n' "$pin" "$version" | sort -V | head -n 1) == "$pin" ]]; then
+          relation=current
+        else
           relation=older
         fi
-        if [ "$relation" = "$want" ]; then
-          echo "ok   $name $version: $relation, upstream pins $pin"
-        else
-          fail "$name $version is $relation, not $want: upstream pins $pin"
-        fi
+        case " ${toString older} : ${toString unchecked} " in
+          *" $name "*:*) want=older ;;
+          *:*" $name "*) want=$relation ;;
+          *) want=current ;;
+        esac
+        echo "$name ''${version:-none}: $relation, upstream pins $pin"
+        [[ $relation == "$want" ]] || fail "$name is $relation, not $want"
+      done <pins
+      [[ -s pins ]] || fail "no pins"
+      for name in ${toString (older ++ unchecked)}; do
+        grep -q "^$name " pins || fail "upstream has no pin of $name"
+      done
+      # ARTEX's own version is dev until it is built.
+      if grep -hE '^ARG \w+_VERSION=' ${toString pinFiles} | grep -vE '=(dev|v?[0-9.]+)$'; then
+        fail "pins of a form not read"
+      fi
+
+      export HOME=$TMPDIR/home LANG=C PATH=${tools}/bin:${tools}/sbin:${pkgs.coreutils}/bin
+      mkdir -p "$HOME"
+      check() {
+        local out
+        out=$("$BASH" -c "$1" 2>&1 </dev/null) || fail "$1: exit status $?, $out"
+        if [[ $out == *"$2"* ]]; then echo "ok   $1: $2"; else fail "$1: no '$2' in $out"; fi
       }
-
-      ${lib.concatMapStrings (c: ''
-        check ${
-          lib.escapeShellArgs [
-            c.cmd
-            (c.expect or "")
-            (toString (c.status or 0))
-          ]
-        }
-      '') allCommands}
-      ${lib.concatMapStrings (
-        {
-          pkg,
-          file,
-          prefix,
-          older ? false,
-        }:
-        ''
-          pin ${
+      ${lib.concatStrings (
+        lib.mapAttrsToList (
+          cmd: expect:
+          "check ${
             lib.escapeShellArgs [
-              pkg.pname
-              pkg.version
-              "${upstream}/${file}"
-              prefix
-              (if older then "older" else "current")
+              cmd
+              expect
             ]
-          }
-        ''
-      ) pins}
-      ${lib.concatMapStrings ({ assertion, message }: report assertion message) assertions}
-      echo ${lib.escapeShellArg "license: ${lib.licenses.toSPDX tools.meta.license}"}
-
+          }\n"
+        ) commands
+      )}
+      ${lib.concatMapStrings (test: "check ${lib.escapeShellArg test} ''\n") tests}
       [ "$failed" = 0 ]
       touch $out
     '';
@@ -361,13 +317,11 @@ in
       })
     ];
 
-  # `copies`: the packages that extraCommands copies files from, counted in the license.
   image =
     pkgs:
     {
       name,
       packages,
-      copies ? [ ],
       users ? { },
       path ? "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
       extraCommands ? "",
@@ -418,8 +372,6 @@ in
         Env = [ "PATH=${path}" ] ++ config.Env or [ ];
       };
       meta = {
-        # dockerTools.caCertificates has no meta: its bundle is cacert's.
-        license = licenseOf pkgs (packages ++ copies ++ (with pkgs; [ cacert ]));
         platforms = [ "x86_64-linux" ];
       }
       // meta;

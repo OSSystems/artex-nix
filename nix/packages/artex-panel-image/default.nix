@@ -44,7 +44,6 @@ flake.lib.image pkgs {
       playwright
       nodejs_22
     ]);
-  copies = [ artex ];
   users.artex-exec = {
     uid = 10001;
     gid = 10001;

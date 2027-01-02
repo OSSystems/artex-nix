@@ -92,4 +92,4 @@ With `enable = false`, or with the module gone, a switch stops its units, as a s
 
 ## Versions
 
-The images carry the tools of upstream's Dockerfiles at the versions in this flake's nixpkgs, so some differ from upstream's pins. Python is 3.14 here, in the panel and the worker; upstream's panel has 3.12, and its worker Debian's 3.11. The panel's nuclei templates are 10.5.4 here and 10.5.1 upstream; they follow nixpkgs, not ARTEX releases.
+The images carry the tools of upstream's Dockerfiles at the versions in this flake's nixpkgs, so some differ from upstream's pins. Python is 3.14 here, in the panel and the worker; upstream's panel has 3.12, and its worker Debian's 3.11. The panel's nuclei templates follow nixpkgs too, not ARTEX releases.
