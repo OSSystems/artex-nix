@@ -1,5 +1,5 @@
 # artex-worker-tools, offline, against the upstream worker image (BaaRai/ARTEX
-# v0.7.3, Dockerfile.worker).
+# v0.7.3.1, Dockerfile.worker).
 {
   pkgs,
   perSystem,
@@ -124,7 +124,7 @@ flake.lib.toolsCheck pkgs {
     "telnetlib"
   ];
 
-  # What Dockerfile.worker (v0.7.3) pins, but for adb: platform-tools 37.0.3, and nixpkgs has
+  # What Dockerfile.worker (v0.7.3.1) pins, but for adb: platform-tools 37.0.3, and nixpkgs has
   # android-tools 37.0.1.
   pins = with pkgs; [
     {

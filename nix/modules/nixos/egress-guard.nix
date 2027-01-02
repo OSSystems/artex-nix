@@ -1,5 +1,5 @@
 # The ARTEX egress guard reimplemented in native nftables, in place of upstream's egress-guard
-# container (BaaRai/ARTEX v0.7.3, egress-guard/, AGPL-3.0). Its log prefix, mode and
+# container (BaaRai/ARTEX v0.7.3.1, egress-guard/, AGPL-3.0). Its log prefix, mode and
 # setup-failure phrases and report layout are upstream's word for word, to match its docs.
 {
   config,
@@ -42,7 +42,7 @@ let
   domainType = lib.types.strMatching domainRegex;
   cidrType = lib.types.strMatching cidrRegex;
 
-  # Upstream's egress-guard/lists/base-domains.txt, ARTEX v0.7.3.
+  # Upstream's egress-guard/lists/base-domains.txt, ARTEX v0.7.3.1.
   upstreamBaseDomains = [
     "api.deepseek.com"
     "api.anthropic.com"
@@ -1133,7 +1133,7 @@ in
 
     systemd.services.${unit} = {
       description = "ARTEX egress guard";
-      documentation = [ "https://github.com/BaaRai/ARTEX/blob/v0.7.3/egress-guard/README.md" ];
+      documentation = [ "https://github.com/BaaRai/ARTEX/blob/v0.7.3.1/egress-guard/README.md" ];
       wantedBy = [ "multi-user.target" ];
       requires = [ "nftables.service" ];
       # After Docker, so the bridge of a network it creates at start exists for the interface check.
