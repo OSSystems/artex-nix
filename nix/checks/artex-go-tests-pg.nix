@@ -2,7 +2,6 @@
 { pkgs, perSystem, ... }:
 let
   inherit (perSystem.self) artex;
-  # Upstream CI's postgres service (.github/workflows/ci.yml, v0.7.3.1).
   pg = {
     user = "artex";
     password = "testpass";
@@ -23,7 +22,7 @@ artex.overrideAttrs (old: {
 
   dontBuild = true;
   doInstallCheck = false;
-  # As upstream CI (-p 1): in parallel, test packages delete each other's rows.
+  # In parallel, test packages delete each other's rows.
   goTestJobs = 1;
 
   nativeCheckInputs =
@@ -48,7 +47,7 @@ artex.overrideAttrs (old: {
   '';
   # An attribute, not in a phase: phases are environment variables too, and
   # TestSealedEnvironmentHandoff fails on "ARTEX_PG_DSN=" in any of them.
-  # Temporary: until an ARTEX release has https://github.com/BaaRai/ARTEX/pull/2757 (merged after v0.7.3.1).
+  # Temporary: until an ARTEX release has https://github.com/BaaRai/ARTEX/pull/2757.
   ARTEX_PG_DSN = "postgres://${pg.user}:${pg.password}@127.0.0.1:${toString pg.port}/${pg.database}?sslmode=disable";
 
   # Without a database the database tests skip themselves, so check that each

@@ -1,5 +1,4 @@
-# The runner image of upstream's Dockerfile.runner (BaaRai/ARTEX v0.7.3.1): the one container
-# with the engine socket. curl and /bin/sh are for its compose healthcheck.
+# curl and /bin/sh are for the healthcheck.
 {
   pkgs,
   perSystem,

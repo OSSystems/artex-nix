@@ -1,5 +1,4 @@
-# The per-task worker image of upstream's Dockerfile.worker (BaaRai/ARTEX v0.7.3.1). The runner
-# starts one per task. `.override { extraPackages = [ … ]; }` adds programs to it.
+# `.override { extraPackages = [ … ]; }` adds programs to it.
 {
   pkgs,
   perSystem,
@@ -12,9 +11,7 @@ let
   inherit (perSystem.self) artex artex-worker-tools;
   inherit (artex-worker-tools) python;
 
-  # sandbox/types.go (v0.7.3.1), WorkerPycachePrefix: the runner's PYTHONPYCACHEPREFIX, on a
-  # read-only rootfs. Dockerfile.worker prebuilds the bytecode of the stdlib and
-  # of the installed packages there.
+  # The runner's PYTHONPYCACHEPREFIX. The rootfs is read-only, so the bytecode is built here.
   pycachePrefix = "usr/local/lib/artex-pycache";
 in
 flake.lib.image pkgs {
@@ -36,7 +33,7 @@ flake.lib.image pkgs {
     # command, lets it read and run what is in /usr, /lib and the like, not in /nix/store,
     # where every program here is. The policy names /libx32 too, which x86_64 has no use for,
     # and follows a link there. Temporary: until an ARTEX release has ARTEX_WORKER_EXEC_DIR
-    # (https://github.com/BaaRai/ARTEX/pull/2801, open) or another way to name an image's directory.
+    # (https://github.com/BaaRai/ARTEX/pull/2801) or another way to name an image's directory.
     ln -s /nix/store libx32
     cp ${artex}/bin/{artex-exec-wrap,artex-adb-relay,artex-adb-broker,artex-android-surface} usr/local/bin/
     # The adb on PATH is upstream's shim, which reaches the task's device through its proxy.

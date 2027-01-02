@@ -1,5 +1,4 @@
-# The stack of upstream's docker-compose.yml (BaaRai/ARTEX v0.7.3.1) on one NixOS host, from the
-# images this flake builds, with PostgreSQL on the host.
+# The stack of upstream's docker-compose.yml on one NixOS host, but with PostgreSQL on the host.
 { flake, ... }:
 {
   config,
@@ -104,7 +103,6 @@ let
         "True"
       ];
 
-  # cmd/artex-runner/main.go (v0.7.3.1), parseDNSList: comma or space separated.
   taskDnsInPools =
     lib.filter (address: isIpv4 address && lib.any (pool: overlaps pool "${address}/32") pools)
       (
@@ -171,7 +169,7 @@ let
     settings: managed: secretNames:
     lib.intersectLists (lib.attrNames settings) (lib.attrNames managed ++ secretNames);
 
-  # docker-compose.yml (v0.7.3.1): each root "MUST also be identity-mounted" into the runner, read-only.
+  # The runner needs each root at the same path as the host has it.
   extraBindRoots = lib.filter (root: root != "") (
     map lib.trim (
       lib.splitString "," (toString (cfg.runner.settings.ARTEX_WORKER_EXTRA_BIND_ROOTS or ""))
@@ -199,7 +197,6 @@ let
   isIpv4Cidr = cidr: builtins.match ipv4CidrPattern cidr != null;
 
   ipv4 = address: lib.foldl (sum: octet: sum * 256 + lib.toInt octet) 0 (lib.splitString "." address);
-  # False unless both are IPv4.
   overlaps =
     a: b:
     let
@@ -317,8 +314,8 @@ let
       else error("an element of unknown form: \(tojson)") end
   '';
 
-  # The rule set, and the subnets of the runner's task networks, by the labels of
-  # sandbox/types.go (v0.7.3.1): each stays until its task is deleted, in the pools it came from.
+  # The rule set, and the subnets of the runner's task networks: each stays until its task is
+  # deleted, in the pools it came from.
   loadTasksFirewall = pkgs.writeShellApplication {
     name = "artex-tasks-firewall";
     runtimeInputs = with pkgs; [
@@ -359,9 +356,9 @@ let
     docker ps --quiet --filter label=artex.managed_by=artex-runner | xargs -r docker stop
   '';
 
-  # sandbox/docker.go (v0.7.3.1), checkNetwork: the runner refuses a task network without isolated
-  # gateways, which it made before v0.7.3, while containers are on it. A task's workspace is on
-  # this host, and its next command makes its network and containers again.
+  # The runner refuses a task network without isolated gateways, which it made before v0.7.3,
+  # while containers are on it. A task's workspace is on this host, and its next command makes its
+  # network and containers again.
   dropOldTaskNetworks = dockerScript "drop-old-task-networks" (with pkgs; [ findutils ]) ''
     docker network ls --quiet --filter label=artex.managed_by=artex-runner --filter label=artex.task \
       | xargs -r docker network inspect --format '{{.Id}} {{.Name}} {{index .Labels "artex.task"}} {{with index .Options "com.docker.network.bridge.gateway_mode_ipv4"}}{{.}}{{end}}' \
@@ -988,7 +985,7 @@ in
           ensureDBOwnership = true;
         }
       ];
-      # db/db.go (v0.7.3.1), ensureDatabase: the panel connects to postgres to create artex.
+      # postgres too: the panel connects to it to create artex.
       authentication = "local artex,postgres artex scram-sha-256";
     };
 
@@ -1052,7 +1049,7 @@ in
       };
     };
 
-    # sandbox/docker.go (v0.7.3.1) never pulls, and a prune with --all removes the task images
+    # The runner never pulls, and a prune with --all removes the task images
     # while no task runs.
     systemd.services.artex-images = {
       description = "ARTEX images, loaded again after Docker's prune";

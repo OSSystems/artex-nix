@@ -1,5 +1,3 @@
-# artex-worker-tools, offline, against the upstream worker image (BaaRai/ARTEX
-# v0.7.3.1, Dockerfile.worker).
 {
   pkgs,
   perSystem,

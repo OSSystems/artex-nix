@@ -1,4 +1,4 @@
-# bbot as BaaRai/ARTEX v0.7.3.1 runs it, in a VM: offline, no sudo, a fresh home
+# bbot as ARTEX runs it, in a VM: offline, no sudo, a fresh home
 # and only coreutils on PATH, so everything else must come from the bbot package.
 { pkgs, perSystem, ... }:
 let

@@ -1,5 +1,3 @@
-# artex-panel-tools, offline, against the upstream panel image (BaaRai/ARTEX
-# v0.7.3.1, Dockerfile).
 {
   pkgs,
   perSystem,

@@ -1,5 +1,3 @@
-# Builds the web UI a second time and checks that both builds are the same,
-# file for file.
 { pkgs, perSystem, ... }:
 let
   inherit (perSystem.self.artex) webui;

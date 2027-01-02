@@ -2,7 +2,7 @@
 # PLAYWRIGHT*_VERSION ARGs of an ARTEX tag's Dockerfile, then regenerates
 # browsers.json from their playwright-core copies.
 
-usage="usage: playwright-browsers-update <ARTEX release tag, such as v0.7.3.1>"
+usage="usage: playwright-browsers-update <ARTEX release tag, vX.Y.Z[.N]>"
 if [[ ${1-} == -h || ${1-} == --help ]]; then
   echo "$usage"
   exit 0

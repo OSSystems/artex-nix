@@ -1,6 +1,6 @@
 # nixpkgs bbot with the module dependencies that upstream's image installs at
-# build time (BaaRai/ARTEX v0.7.3.1, Dockerfile: `bbot --install-all-deps`), so a
-# scan installs nothing, with or without --no-deps.
+# build time (`bbot --install-all-deps`), so a scan installs nothing, with or
+# without --no-deps.
 { pkgs, ... }:
 let
   inherit (pkgs) lib;
