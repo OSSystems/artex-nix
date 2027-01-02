@@ -46,7 +46,9 @@ let
   # Forcing an option's value runs its type's check.
   invalid =
     modules: option:
-    !(builtins.tryEval (builtins.deepSeq (lib.getAttrFromPath option (evalWith modules)) true)).success;
+    !(builtins.tryEval (
+      builtins.deepSeq (lib.getAttrFromPath (lib.splitString "." option) (evalWith modules)) true
+    )).success;
 
   warned =
     address:
@@ -63,222 +65,26 @@ let
     name = "artex-test";
     tag = "fixed";
   };
-  testSkills = pkgs.writeTextDir "artex-test/SKILL.md" "";
 
-  # A value other than the default for each option, and its effect: on the configuration, or
-  # on what each unit named runs, its scripts and the environment files they name.
-  optionEffects = {
-    bindAddress = {
-      modules = [ { services.artex.bindAddress = "0.0.0.0"; } ];
-      units.artex-panel.has = [ "--publish=0.0.0.0:8787:8787" ];
-    };
-    "bindAddress, IPv6" = {
-      modules = [ { services.artex.bindAddress = "::1"; } ];
-      units.artex-panel.has = [ "--publish=[::1]:8787:8787" ];
-    };
-    settings = {
-      modules = [
-        {
-          services.artex.settings = {
-            ARTEX_LLM_PROVIDER = "anthropic";
-            ARTEX_SANDBOX = null;
-          };
-        }
-      ];
-      units.artex-panel = {
-        has = [ "ARTEX_LLM_PROVIDER=anthropic" ];
-        lacks = [ "ARTEX_SANDBOX=" ];
-      };
-    };
-    environmentFiles = {
-      modules = [ { services.artex.environmentFiles = [ "/run/secrets/artex.env" ]; } ];
-      units.artex-panel.has = [ "/run/secrets/artex.env" ];
-    };
-    runnerTokenFile = {
-      modules = [ { services.artex.runnerTokenFile = "/run/secrets/token"; } ];
-      units = {
-        artex-setup.lacks = [ "runner-token" ];
-        artex-runner.has = [ "read_secret /run/secrets/token" ];
-        artex-panel.has = [ "read_secret /run/secrets/token" ];
-      };
-    };
-    "database.createLocally" = {
-      modules = [ external ];
-      eval = config: !config.services.postgresql.enable && !config.systemd.sockets ? artex-postgresql;
-      units = {
-        artex-setup.lacks = [ "ALTER ROLE" ];
-        artex-panel.lacks = [
-          "/run/artex-postgresql"
-          "ARTEX_PG_DSN"
-        ];
-      };
-    };
-    "database.passwordFile" = {
-      modules = [ { services.artex.database.passwordFile = "/run/secrets/password"; } ];
-      units = {
-        artex-setup = {
-          has = [ "read_secret /run/secrets/password" ];
-          lacks = [ "database-password" ];
-        };
-        artex-panel.has = [ "read_secret /run/secrets/password" ];
-      };
-    };
-    "database.dsnFile" = {
-      modules = [
-        external
-        { services.artex.database.dsnFile = "/run/secrets/dsn"; }
-      ];
-      units.artex-panel.has = [ "read_secret /run/secrets/dsn" ];
-    };
-    "network.bridgeName" = {
-      modules = [ { services.artex.network.bridgeName = "br-test"; } ];
-      units.artex-setup.has = [ "network artex_default false 172.31.250.0/24 172.31.250.1 br-test" ];
-    };
-    dockerAddressPools = {
-      modules = [ { services.artex.dockerAddressPools = [ pool ]; } ];
-      eval = config: config.virtualisation.docker.daemon.settings.default-address-pools == [ pool ];
-    };
-    "dockerAddressPools, past iptables' reverse-path filter" = {
-      modules = [ { services.artex.dockerAddressPools = [ pool ]; } ];
-      eval =
-        config:
-        lib.hasInfix "nixos-fw-rpfilter -i br-+ -s 10.200.0.0/16 -j RETURN" config.networking.firewall.extraCommands;
-    };
-    "dockerAddressPools, past nftables' reverse-path filter" = {
-      modules = [
-        {
-          services.artex.dockerAddressPools = [ pool ];
-          networking.nftables = {
-            enable = true;
-            flushRuleset = false;
-          };
-        }
-      ];
-      eval =
-        config:
-        lib.hasInfix ''iifname "br-*" ip saddr { 10.200.0.0/16 } accept'' config.networking.firewall.extraReversePathFilterRules;
-    };
-    "worker.extraPackages" = {
-      modules = [
-        (
-          { pkgs, ... }:
-          {
-            services.artex.worker.extraPackages = with pkgs; [ hello ];
-          }
-        )
-      ];
-      eval =
-        config:
-        config.services.artex.images.worker.drvPath != defaults.services.artex.images.worker.drvPath;
-    };
-    "runner.settings" = {
-      modules = [
-        {
-          services.artex.runner.settings = {
-            ARTEX_WORKER_MEMORY_MIB = 4096;
-            ARTEX_WORKER_EXTRA_BIND_ROOTS = "/srv/a, /srv/b";
-            ARTEX_CAPTURE_UPSTREAM = null;
-          };
-        }
-      ];
-      units.artex-runner = {
-        has = [
-          "ARTEX_WORKER_MEMORY_MIB=4096"
-          "--volume=/srv/a:/srv/a:ro"
-          "--volume=/srv/b:/srv/b:ro"
-        ];
-        lacks = [ "ARTEX_CAPTURE_UPSTREAM=" ];
-      };
-    };
-    images = {
-      modules = [ { services.artex.images.egressProxy = fixedTagImage; } ];
-      units = {
-        artex-setup.has = [ "load egress-proxy artex-test fixed ${fixedTagImage}" ];
-        artex-runner.has = [ "ARTEX_EGRESS_PROXY_IMAGE=artex-test:fixed" ];
-      };
-    };
-    "images.panel" = {
-      modules = [
-        {
-          services.artex.images.panel = fixedTagImage // {
-            skills = testSkills;
-          };
-        }
-      ];
-      units.artex-setup.has = [
-        "/bin/artex-skills-sync ${testSkills} /var/lib/artex/skills /var/lib/artex/skills-upstream"
-      ];
-    };
-  };
-
-  optionConfigs = lib.mapAttrs (_: effect: evalWith effect.modules) optionEffects;
-
-  unitFiles =
-    config: unit:
+  # The other options' effects: this test's machine and artex-sandbox's, at run time.
+  passwordFileCheck =
     let
-      service = config.systemd.services.${unit}.serviceConfig;
-    in
-    lib.filter (lib.hasPrefix builtins.storeDir) (
-      map toString (
-        lib.concatMap (key: lib.toList (service.${key} or [ ])) [
-          "ExecStartPre"
-          "ExecStart"
-          "ExecStartPost"
-        ]
-      )
-    );
-
-  optionEffectsCheck = pkgs.runCommand "artex-option-effects" { } ''
-    failed=0
-    # expect OPTION UNIT has|lacks TEXT FILE...: TEXT in the files, or in the environment
-    # files they name.
-    expect() {
-      local option=$1 unit=$2 want=$3 text=$4 found=no file
-      shift 4
-      for file in "$@" $(grep -ohE '/nix/store/[0-9a-z]{32}-artex-[a-z-]+\.env' "$@" | sort -u); do
-        if grep -qF -- "$text" "$file"; then
-          found=yes
-        fi
-      done
-      case $want-$found in
-        has-yes | lacks-no) echo "ok   $option: $unit $want $text" ;;
-        *) echo "FAIL $option: $unit $want $text" && failed=1 ;;
-      esac
-    }
-    ${lib.concatStrings (
-      lib.mapAttrsToList (
-        option: effect:
-        lib.concatStrings (
-          lib.mapAttrsToList (
-            unit: expected:
-            lib.concatMapStrings
-              (
-                want:
-                lib.concatMapStrings (text: ''
-                  expect ${
-                    lib.escapeShellArgs (
-                      [
-                        option
-                        unit
-                        want
-                        text
-                      ]
-                      ++ unitFiles optionConfigs.${option} unit
-                    )
-                  }
-                '') (expected.${want} or [ ])
-              )
-              [
-                "has"
-                "lacks"
-              ]
-          ) (effect.units or { })
+      inherit
+        ((evalWith [ { services.artex.database.passwordFile = "/run/secrets/password"; } ]).systemd.services
         )
-      ) optionEffects
-    )}
-    [ "$failed" = 0 ]
-    mkdir $out
-  '';
+        artex-setup
+        artex-panel
+        ;
+    in
+    pkgs.runCommand "artex-password-file" { } ''
+      for script in ${lib.head artex-setup.serviceConfig.ExecStart} ${artex-panel.serviceConfig.ExecStartPre}; do
+        grep -F 'read_secret /run/secrets/password' "$script"
+      done
+      if grep -F 'generate /var/lib/artex/secrets/database-password' ${lib.head artex-setup.serviceConfig.ExecStart}; then
+        exit 1
+      fi
+      mkdir $out
+    '';
 
   evalChecks = {
     "the defaults are accepted" = refusals [ ] == [ ];
@@ -296,47 +102,30 @@ let
         (
           { modules, option }:
           invalid modules option
-          && !invalid [ (lib.setAttrByPath option (lib.mkForce "/run/secrets/x")) ] option
+          && !invalid [
+            (lib.setAttrByPath (lib.splitString "." option) (lib.mkForce "/run/secrets/x"))
+          ] option
         )
         [
           {
             modules = [ { services.artex.runnerTokenFile = inStore; } ];
-            option = [
-              "services"
-              "artex"
-              "runnerTokenFile"
-            ];
+            option = "services.artex.runnerTokenFile";
           }
           {
             modules = [ { services.artex.database.passwordFile = inStore; } ];
-            option = [
-              "services"
-              "artex"
-              "database"
-              "passwordFile"
-            ];
+            option = "services.artex.database.passwordFile";
           }
           {
             modules = [
               external
               { services.artex.database.dsnFile = inStore; }
             ];
-            option = [
-              "services"
-              "artex"
-              "database"
-              "dsnFile"
-            ];
+            option = "services.artex.database.dsnFile";
           }
         ];
-    "environment files in the Nix store are refused" =
-      invalid
-        [ { services.artex.environmentFiles = [ inStore ]; } ]
-        [
-          "services"
-          "artex"
-          "environmentFiles"
-        ];
+    "environment files in the Nix store are refused" = invalid [
+      { services.artex.environmentFiles = [ inStore ]; }
+    ] "services.artex.environmentFiles";
     "an external database's DSN with the local database is refused" = refused [
       { services.artex.database.dsnFile = "/run/secrets/dsn"; }
     ] "createLocally = false";
@@ -363,15 +152,9 @@ let
         ];
       }
     ] "overlap";
-    "a bridge name longer than Linux allows is refused" =
-      invalid
-        [ { services.artex.network.bridgeName = "br-artex-1234567"; } ]
-        [
-          "services"
-          "artex"
-          "network"
-          "bridgeName"
-        ];
+    "a bridge name longer than Linux allows is refused" = invalid [
+      { services.artex.network.bridgeName = "br-artex-1234567"; }
+    ] "services.artex.network.bridgeName";
     "address pools that another module adds, or docker0's address, over the stack's networks are refused" =
       refused [
         {
@@ -419,23 +202,16 @@ let
             };
           }
         ] == [ ];
-    "an address pool with a leading zero is refused" =
-      invalid
-        [
+    "an address pool with a leading zero is refused" = invalid [
+      {
+        services.artex.dockerAddressPools = [
           {
-            services.artex.dockerAddressPools = [
-              {
-                base = "172.024.0.0/14";
-                size = 24;
-              }
-            ];
+            base = "172.024.0.0/14";
+            size = 24;
           }
-        ]
-        [
-          "services"
-          "artex"
-          "dockerAddressPools"
         ];
+      }
+    ] "services.artex.dockerAddressPools";
     "an nftables firewall that flushes the whole rule set is refused" = refused [
       {
         networking.nftables = {
@@ -456,16 +232,7 @@ let
     "a panel image without its skills is refused" = refused [
       { services.artex.images.panel = fixedTagImage; }
     ] "passthru.skills";
-  }
-  // lib.concatMapAttrs (
-    option: effect:
-    {
-      "option ${option}: the value is accepted" = refusalsOf optionConfigs.${option} == [ ];
-    }
-    // lib.optionalAttrs (effect ? eval) {
-      "option ${option}: its effect on the configuration" = effect.eval optionConfigs.${option};
-    }
-  ) optionEffects;
+  };
 
   # The skills rule's whole table: each of the three digests is none (-) or one of a, b and c,
   # and rows that only rename the letters are left out.
@@ -824,6 +591,13 @@ let
         with subtest("the panel answers on 8787"):
             machine.wait_until_succeeds("curl -fsS http://127.0.0.1:8787/api/health | jq -e .ok", timeout=300)
 
+        with subtest("the panel is the packaged version, and serves the web UI from its own binary"):
+            machine.succeed("docker logs artex 2>&1 | grep -F 'version ${artex.version} ' > /dev/null")
+            machine.succeed("grep -qaF $(grep -xE '[0-9a-f]{40}' ${artex.src}/COMMIT) ${artex}/bin/artex")
+            machine.succeed("curl -fsS http://127.0.0.1:8787/ | cmp - ${artex.webui}/index.html")
+            chunk = machine.succeed("grep -oE '/_next/static/chunks/[^\"]+\.js' ${artex.webui}/index.html | head -n 1").strip()
+            machine.succeed(f"curl -fsS http://127.0.0.1:8787{chunk} | cmp - ${artex.webui}{chunk}")
+
         with subtest("the panel is connected to the database"):
             machine.wait_until_succeeds("curl -fsS http://127.0.0.1:8787/api/ready | jq -e .ready", timeout=120)
 
@@ -1051,7 +825,7 @@ test.overrideTestDerivation (old: {
   # sources an input that is a file.
   nativeBuildInputs = old.nativeBuildInputs ++ [
     noSecretInStore
-    optionEffectsCheck
+    passwordFileCheck
     skillsRule
     skillsSyncStops
   ];

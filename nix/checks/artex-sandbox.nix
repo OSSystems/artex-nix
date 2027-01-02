@@ -23,6 +23,7 @@ let
   # 8788, in place of the recording proxy, it logs each request's peer and head and answers it.
   panelStandIn = pkgs.dockerTools.streamLayeredImage {
     name = "artex-panel-stand-in";
+    tag = "fixed";
     contents = with pkgs; [
       busybox
       curlMinimal
@@ -70,7 +71,7 @@ let
     buildPhase = ''
       runHook preBuild
       mkdir -p $out/bin
-      for package in cmd/artex-exec-wrap landlock server; do
+      for package in cmd/artex-exec-wrap landlock sandbox server; do
         go test -c -tags=embedui -vet=off -o "$out/bin/''${package##*/}.test" ./$package
       done
       runHook postBuild
@@ -217,9 +218,21 @@ pkgs.testers.runNixOSTest {
         enable = true;
         images.panel = panelStandIn;
         # Options other than the defaults, which only this test sets at run time.
+        bindAddress = "::1";
+        settings = {
+          ARTEX_LLM_PROVIDER = "anthropic";
+          ARTEX_EXPGRAPH = null;
+        };
+        database = {
+          createLocally = false;
+          dsnFile = "/var/lib/artex-test/dsn";
+        };
         runnerTokenFile = tokenFile;
         network.bridgeName = "br-sandbox";
         runner.settings = {
+          ARTEX_WORKER_MEMORY_MIB = 1024;
+          ARTEX_WORKER_EXTRA_BIND_ROOTS = "/srv/a, /srv/b";
+          ARTEX_DOCKER_MEMORY_OBSERVE = null;
           ARTEX_ADB_ENDPOINTS = adb.endpoint;
           ARTEX_ADB_SERIAL = adb.serial;
         };
@@ -231,6 +244,9 @@ pkgs.testers.runNixOSTest {
       systemd.tmpfiles.rules = [
         "d /var/lib/artex-test 0700 root root -"
         "f ${tokenFile} 0600 root root - sandbox-runner-token"
+        "f /var/lib/artex-test/dsn 0600 root root - postgres://external"
+        "d /srv/a"
+        "d /srv/b"
       ];
 
       # After each stop of the rule, at shutdown too: whether Docker answers, and how many task
@@ -277,7 +293,7 @@ pkgs.testers.runNixOSTest {
   testScript =
     { nodes, ... }:
     let
-      inherit (nodes.machine.services.artex.images) panel worker;
+      inherit (nodes.machine.services.artex.images) panel worker egressProxy;
       inherit (nodes.machine.system.build) toplevel;
     in
     ''
@@ -290,6 +306,7 @@ pkgs.testers.runNixOSTest {
       HOST_ADDRESS = "${hostAddress}"
       HOST_ADDRESSES = [HOST_ADDRESS, "${nodes.machine.networking.primaryIPAddress}"]
       WORKER_IMAGE = "${imageRef worker}"
+      PROXY_IMAGE = "${imageRef egressProxy}"
       PANEL_IMAGE = "${imageRef panel}"
       AUDIT = "/var/lib/artex/data/egress-audit"
       CAPTURE_CA = open("${captureCA}").read()
@@ -420,7 +437,16 @@ pkgs.testers.runNixOSTest {
       machine.wait_until_succeeds("docker exec artex true", timeout=60)
       TOKEN = machine.succeed("cat ${tokenFile}")
 
-      with subtest("the runner token file and the bridge name set here take effect"):
+      with subtest("the options set here take effect"):
+          machine.succeed("curl -fsS http://[::1]:8787/ | grep -x panel")
+          panel, runner = (json.loads(machine.succeed(f"docker inspect -f '{{{{json .}}}}' {name}")) for name in ["artex", "artex-runner"])
+          env = {name: dict(entry.split("=", 1) for entry in container["Config"]["Env"]) for name, container in [("panel", panel), ("runner", runner)]}
+          assert env["panel"]["ARTEX_LLM_PROVIDER"] == "anthropic" and env["panel"]["ARTEX_PG_DSN"] == "postgres://external", env["panel"]
+          assert "ARTEX_EXPGRAPH" not in env["panel"] and "ARTEX_DOCKER_MEMORY_OBSERVE" not in env["runner"], env
+          assert env["runner"]["ARTEX_WORKER_MEMORY_MIB"] == "1024", env["runner"]
+          assert {"/srv/a:/srv/a:ro", "/srv/b:/srv/b:ro"} <= set(runner["HostConfig"]["Binds"]), runner["HostConfig"]["Binds"]
+          machine.fail("test -e /run/artex-postgresql")
+          machine.fail("systemctl cat postgresql.service")
           machine.fail("test -e /var/lib/artex/secrets/runner-token")
           machine.succeed("ip -4 addr show br-sandbox | grep -F 172.31.250.1/24 > /dev/null")
 
@@ -475,6 +501,19 @@ pkgs.testers.runNixOSTest {
                   f" -e ARTEX_LANDLOCK_TEST=1 -v {GO_TESTS}/{name}.test:/usr/local/bin/go.test:ro {WORKER_IMAGE} go.test -test.v 2>&1"
               )
               passed(out, tests)
+
+      with subtest("upstream's tests of its sandbox pass against these images"):
+          machine.succeed(
+              f"docker tag {WORKER_IMAGE} artex-worker:local",
+              f"docker tag {PROXY_IMAGE} artex-egress-proxy:local",
+          )
+          # Each test that this pattern names skips itself without the variable.
+          pattern = "^TestDocker(Sandbox|Landlock|Timeout|Command)|^TestArtexPot"
+          out = machine.succeed(
+              f"cd /tmp && ARTEX_SANDBOX_DOCKER_TEST=1 {GO_TESTS}/sandbox.test -test.v -test.run '{pattern}' 2>&1", timeout=600
+          )
+          print(out)
+          assert out.count("\n--- PASS: ") >= 7 and "--- SKIP" not in out, out
 
       with subtest("upstream's test that shares a directory with the executor passes, as an ordinary user"):
           test = "TestShareWithExecGroupSkipsSocketsAndFIFOs"
