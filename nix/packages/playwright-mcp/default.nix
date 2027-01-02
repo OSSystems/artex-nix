@@ -1,5 +1,5 @@
 # @playwright/mcp at ARTEX's PLAYWRIGHT_MCP_VERSION pin; bumped with
-# the browsers by playwright-browsers/update.sh, so the daily update skips it.
+# the browsers by playwright-browsers/update.sh.
 #
 # Adapted from nixpkgs, pkgs/by-name/pl/playwright-mcp/package.nix:
 # Copyright (c) 2003-2026 Eelco Dolstra and the Nixpkgs/NixOS contributors, MIT.
@@ -27,8 +27,6 @@ pkgs.buildNpmPackage (finalAttrs: {
   # No browser default, which would override a --config file's: ARTEX's rows
   # pass --browser chromium (db/browser_mcp.go).
   makeWrapperArgs = perSystem.self.playwright-browsers.wrapperArgs;
-
-  passthru.skipBulkUpdate = true;
 
   meta = {
     description = "Playwright MCP server";

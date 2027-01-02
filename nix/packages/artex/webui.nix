@@ -23,7 +23,9 @@ buildNpmPackage {
 
   # `next build` puts a random build ID in every page, so no two builds match.
   # Temporary: until an ARTEX release reads NEXT_BUILD_ID (https://github.com/BaaRai/ARTEX/pull/2758).
-  postPatch = ''
+  # Not in postPatch: the npm dependencies inherit it, so once upstream changes the line, the
+  # update could not get their new hash.
+  preBuild = ''
     substituteInPlace next.config.mjs --replace-fail \
       'export default nextConfig;' \
       'export default { ...nextConfig, generateBuildId: () => "artex-${version}" };'
