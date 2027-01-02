@@ -1,4 +1,4 @@
-# The panel image of upstream's Dockerfile (BaaRai/ARTEX v0.7.3), with this flake's packages in
+# The panel image of upstream's Dockerfile (BaaRai/ARTEX v0.7.3.1), with this flake's packages in
 # place of what that Dockerfile downloads.
 {
   pkgs,

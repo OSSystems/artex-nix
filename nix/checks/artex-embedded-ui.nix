@@ -15,7 +15,7 @@ pkgs.stdenvNoCC.mkDerivation {
     artex.postgresql
     postgresqlTestHook
   ];
-  # As upstream's docker-compose.yml (v0.7.3).
+  # As upstream's docker-compose.yml (v0.7.3.1).
   PGUSER = "artex";
   PGDATABASE = "artex";
 

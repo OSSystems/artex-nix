@@ -1,6 +1,6 @@
 # Running ARTEX with `services.artex`
 
-The `services.artex` module runs ARTEX v0.7.3 on one NixOS host, as upstream's `docker-compose.yml` does: the panel and the runner in Docker, and per task a worker and an egress proxy, which the runner starts. The images are built by this flake; nothing is pulled. PostgreSQL runs on the host, with your `services.postgresql.settings`: the checkpoint and WAL settings of upstream's compose file are not applied, as other databases may share it.
+The `services.artex` module runs ARTEX v0.7.3.1 on one NixOS host, as upstream's `docker-compose.yml` does: the panel and the runner in Docker, and per task a worker and an egress proxy, which the runner starts. The images are built by this flake; nothing is pulled. PostgreSQL runs on the host, with your `services.postgresql.settings`: the checkpoint and WAL settings of upstream's compose file are not applied, as other databases may share it.
 
 The host must be x86_64-linux, with at least 2 CPUs: the runner gives each worker two. With `networking.nftables.enable`, set `networking.nftables.flushRuleset = false`: a flush would delete the module's firewall rule and Docker's.
 

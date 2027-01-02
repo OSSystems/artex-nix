@@ -1,4 +1,4 @@
-# The per-task worker image of upstream's Dockerfile.worker (BaaRai/ARTEX v0.7.3). The runner
+# The per-task worker image of upstream's Dockerfile.worker (BaaRai/ARTEX v0.7.3.1). The runner
 # starts one per task. `.override { extraPackages = [ … ]; }` adds programs to it.
 {
   pkgs,
@@ -12,7 +12,7 @@ let
   inherit (perSystem.self) artex artex-worker-tools;
   inherit (artex-worker-tools) python;
 
-  # sandbox/types.go (v0.7.3), WorkerPycachePrefix: the runner's PYTHONPYCACHEPREFIX, on a
+  # sandbox/types.go (v0.7.3.1), WorkerPycachePrefix: the runner's PYTHONPYCACHEPREFIX, on a
   # read-only rootfs. Dockerfile.worker prebuilds the bytecode of the stdlib and
   # of the installed packages there.
   pycachePrefix = "usr/local/lib/artex-pycache";

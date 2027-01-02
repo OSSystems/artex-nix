@@ -1,5 +1,5 @@
 # artex-panel-tools, offline, against the upstream panel image (BaaRai/ARTEX
-# v0.7.3, Dockerfile).
+# v0.7.3.1, Dockerfile).
 {
   pkgs,
   perSystem,
@@ -264,7 +264,7 @@ flake.lib.toolsCheck pkgs {
     "telnetlib"
   ];
 
-  # What the upstream Dockerfile (v0.7.3) pins, with bbot, meteorjson and the Python
+  # What the upstream Dockerfile (v0.7.3.1) pins, with bbot, meteorjson and the Python
   # packages from its locks. requirements-system.lock has lxml 6.2.1 and urllib3 2.8.1, which
   # nixpkgs does not have yet: those two keep v0.7.2's pins.
   pins = with pkgs; [

@@ -1,4 +1,4 @@
-# Tools of the upstream worker image (BaaRai/ARTEX v0.7.3, Dockerfile.worker),
+# Tools of the upstream worker image (BaaRai/ARTEX v0.7.3.1, Dockerfile.worker),
 # at nixpkgs versions. No nmap: upstream shadows it with the artex-nmap shim.
 {
   pkgs,

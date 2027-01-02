@@ -2,7 +2,7 @@
 { pkgs, perSystem, ... }:
 let
   inherit (perSystem.self) artex;
-  # Upstream CI's postgres service (.github/workflows/ci.yml, v0.7.3).
+  # Upstream CI's postgres service (.github/workflows/ci.yml, v0.7.3.1).
   pg = {
     user = "artex";
     password = "testpass";

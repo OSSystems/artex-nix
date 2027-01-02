@@ -17,10 +17,10 @@ buildNpmPackage {
   # Here, next to `src`, so that `nix-update --subpackage webui` finds it.
   npmDepsHash = "sha256-n7gNjsq55JVq5PxWOT36xQSBbLKGLC/37DdgigbxUGM=";
 
-  # As upstream's web stage (Dockerfile, v0.7.3).
+  # As upstream's web stage (Dockerfile, v0.7.3.1).
   nodejs = nodejs_22;
 
-  # Upstream skips install scripts (Dockerfile, v0.7.3); so must npm rebuild.
+  # Upstream skips install scripts (Dockerfile, v0.7.3.1); so must npm rebuild.
   npmRebuildFlags = [ "--ignore-scripts" ];
 
   # `next build` puts a random build ID in every page, so no two builds match.

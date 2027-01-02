@@ -1,5 +1,5 @@
 # The Playwright pins of an ARTEX Dockerfile, read as ARTEX's
-# server/playwright_pins_test.go (v0.7.3) reads them:
+# server/playwright_pins_test.go (v0.7.3.1) reads them:
 #   jq -r --arg ref <tag> --rawfile dockerfile <Dockerfile> -f pins.jq <pins.json>
 
 def release: test("^(0|[1-9][0-9]*)\\.(0|[1-9][0-9]*)\\.(0|[1-9][0-9]*)$");

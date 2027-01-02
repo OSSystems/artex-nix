@@ -5,16 +5,16 @@
 let
   inherit (pkgs) lib;
 in
-# The Go minor upstream builds with (Dockerfiles, go.mod, v0.7.3).
+# The Go minor upstream builds with (Dockerfiles, go.mod, v0.7.3.1).
 pkgs.buildGo126Module (finalAttrs: {
   pname = "artex";
-  version = "0.7.3";
+  version = "0.7.3.1";
 
   src = pkgs.fetchFromGitHub {
     owner = "BaaRai";
     repo = "ARTEX";
     tag = "v${finalAttrs.version}";
-    hash = "sha256-Og5TnkKm7f1XY3z14ndJrJ8G9Vyy+/A+1IU4AnrnYd8=";
+    hash = "sha256-7EafEUC83mHg2RrehgSq8qImbYS6eTgog+nvheTXrhs=";
     # postCheckout makes this a git checkout, like upstream's image builds: it
     # keeps the export-ignore paths the release tarball drops.
     postCheckout = ''
@@ -26,7 +26,7 @@ pkgs.buildGo126Module (finalAttrs: {
 
   subPackages = [ "cmd/..." ];
 
-  # build.sh's flags (v0.7.3).
+  # build.sh's flags (v0.7.3.1).
   env.CGO_ENABLED = 0;
   tags = [ "embedui" ];
   ldflags = [
@@ -73,6 +73,12 @@ pkgs.buildGo126Module (finalAttrs: {
     # The wrapper's tests look for bash in Debian's directories only.
     substituteInPlace cmd/artex-exec-wrap/main_linux_test.go \
       --replace-fail '"PATH=/usr/local/sbin:' "\"PATH=$PATH:/usr/local/sbin:"
+    # v0.7.3.1's own compose pins fail this test, which wants three version parts. Temporary: until an
+    # ARTEX release has https://github.com/BaaRai/ARTEX/commit/2a8fffd56cb7498038881434821a9bab525a9734,
+    # whose pattern this is.
+    substituteInPlace sandbox/dockerfile_pins_test.go \
+      --replace-fail 'semverRe := regexp.MustCompile(`^\d+\.\d+\.\d+$`)' \
+        'semverRe := regexp.MustCompile(`^\d+\.\d+\.\d+(?:\.\d+)?$`)'
     go test -tags=${lib.concatStringsSep "," finalAttrs.tags} -vet=off -timeout=30m \
       -p "''${goTestJobs:-$NIX_BUILD_CORES}" \
       -skip=${lib.escapeShellArg "^(${lib.concatStringsSep "|" finalAttrs.skippedTests})$"} ./...
@@ -105,7 +111,7 @@ pkgs.buildGo126Module (finalAttrs: {
     webui = pkgs.callPackage ./webui.nix {
       inherit (finalAttrs) version src;
     };
-    # Upstream's PostgreSQL (docker-compose.yml and CI, v0.7.3).
+    # Upstream's PostgreSQL (docker-compose.yml and CI, v0.7.3.1).
     postgresql = pkgs.postgresql_16;
   };
 

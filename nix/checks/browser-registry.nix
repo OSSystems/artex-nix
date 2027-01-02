@@ -187,7 +187,7 @@ pkgs.runCommand "browser-registry"
       exit 1
     fi
 
-    # As ARTEX's findChromium picks (server/sharedbrowser.go, v0.7.3).
+    # As ARTEX's findChromium picks (server/sharedbrowser.go, v0.7.3.1).
     newest=$(printf '%s\n' "$PLAYWRIGHT_BROWSERS_PATH"/chromium-[0-9]*/chrome-linux64/chrome | sort -V | tail -n 1)
     if [[ $newest != "${playwright-browsers.chromiumExecutable}" ]]; then
       echo "chromiumExecutable is ${playwright-browsers.chromiumExecutable}, ARTEX would pick $newest" >&2
