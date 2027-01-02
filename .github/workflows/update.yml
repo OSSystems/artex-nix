@@ -32,7 +32,7 @@ jobs:
     # Daily; the cron must match the first schedule above.
     if: github.event.schedule == '23 4 * * *' || (github.event_name == 'workflow_dispatch' && inputs.update != 'flake-lock')
     runs-on: octocat-microvm
-    # The Playwright update runs code from npm, so this job only reads;
+    # Playwright's installer, code from npm, downloads the browsers, so this job only reads;
     # packages-pr applies its patch.
     permissions:
       contents: read
@@ -65,7 +65,9 @@ jobs:
               echo "::error::The newest ARTEX release is $new, older than $old here. Was a release withdrawn?"
               exit 1
             fi
-            nix run .#playwright-browsers.updateScript -- "v$new"
+            for package in playwright playwright-browsers; do
+              nix run --inputs-from . nixpkgs#nix-update -- --flake --version=skip "$package"
+            done
             new_source=$(nix build --no-link --print-out-paths .#artex.src)
             changed=$(bash .github/update/upstream-changes.sh "$old_source" "$new_source" <.github/update/upstream-files)
             compare="[changed since v$old](https://github.com/BaaRai/ARTEX/compare/v$old...v$new)"

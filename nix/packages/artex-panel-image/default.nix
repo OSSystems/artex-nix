@@ -11,8 +11,6 @@ let
     artex-panel-tools
     playwright
     playwright-browsers
-    playwright-cli
-    playwright-mcp
     ;
 
   # What upstream puts in /usr/local/bin (its Python base, the tools stage, the Node tarball,
@@ -44,8 +42,6 @@ flake.lib.image pkgs {
     ++ (with pkgs; [
       (lib.hiPrio artex-panel-tools)
       playwright
-      playwright-cli
-      playwright-mcp
       nodejs_22
     ]);
   copies = [ artex ];
